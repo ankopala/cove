@@ -1,0 +1,354 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 54;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000000000000000000016 /* CoveAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000C /* CoveAppDelegate.swift */; };
+		A10000000000000000000017 /* CoveDocument.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* CoveDocument.mm */; };
+		A1000000000000000000001F /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000001E /* main.swift */; };
+		A1000000000000000000002A /* CoveWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* CoveWindowController.swift */; };
+		A1000000000000000000002B /* CoveScrollView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* CoveScrollView.swift */; };
+		A1000000000000000000002C /* CoveKeyHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000022 /* CoveKeyHandler.swift */; };
+		A1000000000000000000002D /* CoveCommandLine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* CoveCommandLine.swift */; };
+		A1000000000000000000002E /* CoveRenderScheduler.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000025 /* CoveRenderScheduler.mm */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A1000000000000000000000B /* Cove.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Cove.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1000000000000000000000C /* CoveAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveAppDelegate.swift; sourceTree = "<group>"; };
+		A1000000000000000000000D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A1000000000000000000000E /* Cove.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Cove.entitlements; sourceTree = "<group>"; };
+		A1000000000000000000000F /* CoveCore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CoveCore.h; sourceTree = "<group>"; };
+		A10000000000000000000010 /* CoveDocument.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CoveDocument.h; sourceTree = "<group>"; };
+		A10000000000000000000011 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.module-map"; path = module.modulemap; sourceTree = "<group>"; };
+		A10000000000000000000012 /* CoveDocument.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = CoveDocument.mm; sourceTree = "<group>"; };
+		A1000000000000000000001E /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		A10000000000000000000020 /* CoveWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveWindowController.swift; sourceTree = "<group>"; };
+		A10000000000000000000021 /* CoveScrollView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveScrollView.swift; sourceTree = "<group>"; };
+		A10000000000000000000022 /* CoveKeyHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveKeyHandler.swift; sourceTree = "<group>"; };
+		A10000000000000000000023 /* CoveCommandLine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveCommandLine.swift; sourceTree = "<group>"; };
+		A10000000000000000000024 /* CoveRenderScheduler.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CoveRenderScheduler.h; sourceTree = "<group>"; };
+		A10000000000000000000025 /* CoveRenderScheduler.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = CoveRenderScheduler.mm; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A10000000000000000000014 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A10000000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000005 /* Sources */,
+				A10000000000000000000006 /* Resources */,
+				A10000000000000000000007 /* Core */,
+				A10000000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A10000000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A1000000000000000000000B /* Cove.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000005 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				A1000000000000000000000C /* CoveAppDelegate.swift */,
+				A1000000000000000000001E /* main.swift */,
+				A10000000000000000000020 /* CoveWindowController.swift */,
+				A10000000000000000000021 /* CoveScrollView.swift */,
+				A10000000000000000000022 /* CoveKeyHandler.swift */,
+				A10000000000000000000023 /* CoveCommandLine.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000006 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				A1000000000000000000000D /* Info.plist */,
+				A1000000000000000000000E /* Cove.entitlements */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000007 /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				A1000000000000000000000F /* CoveCore.h */,
+				A10000000000000000000011 /* module.modulemap */,
+				A10000000000000000000008 /* include */,
+				A10000000000000000000009 /* src */,
+			);
+			name = Core;
+			path = ../Core;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000008 /* include */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000010 /* CoveDocument.h */,
+				A10000000000000000000024 /* CoveRenderScheduler.h */,
+			);
+			path = include;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000009 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000012 /* CoveDocument.mm */,
+				A10000000000000000000025 /* CoveRenderScheduler.mm */,
+			);
+			path = src;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A1000000000000000000000A /* Cove */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A1000000000000000000001D /* Build configuration list for PBXNativeTarget "Cove" */;
+			buildPhases = (
+				A10000000000000000000013 /* Sources */,
+				A10000000000000000000014 /* Frameworks */,
+				A10000000000000000000015 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Cove;
+			productName = Cove;
+			productReference = A1000000000000000000000B /* Cove.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A10000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					A1000000000000000000000A = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = A1000000000000000000001C /* Build configuration list for PBXProject "Cove" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A10000000000000000000002;
+			productRefGroup = A10000000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A1000000000000000000000A /* Cove */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A10000000000000000000015 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A10000000000000000000013 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000016 /* CoveAppDelegate.swift in Sources */,
+				A10000000000000000000017 /* CoveDocument.mm in Sources */,
+				A1000000000000000000001F /* main.swift in Sources */,
+				A1000000000000000000002A /* CoveWindowController.swift in Sources */,
+				A1000000000000000000002B /* CoveScrollView.swift in Sources */,
+				A1000000000000000000002C /* CoveKeyHandler.swift in Sources */,
+				A1000000000000000000002D /* CoveCommandLine.swift in Sources */,
+				A1000000000000000000002E /* CoveRenderScheduler.mm in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A10000000000000000000018 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = (
+					arm64,
+					x86_64,
+				);
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A10000000000000000000019 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+				CODE_SIGN_ENTITLEMENTS = Resources/Cove.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/../Core/include",
+					"$(SRCROOT)/../third_party/mupdf/include",
+				);
+				INFOPLIST_FILE = Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(SRCROOT)/../build/mupdf/universal",
+				);
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = (
+					"-lmupdf",
+					"-lmupdf-third",
+					"-lc++",
+				);
+				OTHER_SWIFT_FLAGS = (
+					"-Xcc",
+					"-fmodule-map-file=$(SRCROOT)/../Core/module.modulemap",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ankopala.cove;
+				PRODUCT_NAME = Cove;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/../Core";
+			};
+			name = Debug;
+		};
+		A1000000000000000000001A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = (
+					arm64,
+					x86_64,
+				);
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A1000000000000000000001B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+				CODE_SIGN_ENTITLEMENTS = Resources/Cove.entitlements;
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/../Core/include",
+					"$(SRCROOT)/../third_party/mupdf/include",
+				);
+				INFOPLIST_FILE = Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(SRCROOT)/../build/mupdf/universal",
+				);
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = (
+					"-lmupdf",
+					"-lmupdf-third",
+					"-lc++",
+				);
+				OTHER_SWIFT_FLAGS = (
+					"-Xcc",
+					"-fmodule-map-file=$(SRCROOT)/../Core/module.modulemap",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ankopala.cove;
+				PRODUCT_NAME = Cove;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/../Core";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A1000000000000000000001C /* Build configuration list for PBXProject "Cove" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000018 /* Debug */,
+				A1000000000000000000001A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A1000000000000000000001D /* Build configuration list for PBXNativeTarget "Cove" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000019 /* Debug */,
+				A1000000000000000000001B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A10000000000000000000001 /* Project object */;
+}

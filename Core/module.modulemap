@@ -1,0 +1,4 @@
+module CoveCore {
+    umbrella header "CoveCore.h"
+    export *
+}
