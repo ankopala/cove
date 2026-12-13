@@ -3,8 +3,15 @@
 #import <mupdf/fitz.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
 
 NSErrorDomain const CoveDocumentErrorDomain = @"com.ankopala.cove.document";
+
+// One main document plus two render workers = 96MB of bounded MuPDF stores.
+// Page bitmaps have a separate app-level LRU budget.
+static const size_t CoveMuPDFStoreLimit = 32 * 1024 * 1024;
 
 // No Objective-C objects with ARC-managed lifetimes are created inside this
 // function. MuPDF's fz_try/fz_catch longjmp must never cross an ARC/Swift frame.
@@ -15,7 +22,7 @@ static BOOL CoveOpenDocument(const char *path,
                              char *errorBuffer,
                              size_t errorBufferSize)
 {
-    fz_context *context = fz_new_context(NULL, NULL, FZ_STORE_UNLIMITED);
+    fz_context *context = fz_new_context(NULL, NULL, CoveMuPDFStoreLimit);
     fz_document *document = NULL;
     int pageCount = 0;
 
@@ -123,6 +130,327 @@ static BOOL CoveRenderPage(fz_context *context,
     return YES;
 }
 
+typedef struct
+{
+    fz_quad *quads;
+    int *hitMarks;
+    int quadCount;
+    int quadCapacity;
+    int hitCount;
+    int allocationFailed;
+} CoveSearchBuffer;
+
+static int CoveCollectSearchHit(fz_context *context, void *opaque, int quadCount, fz_quad *quads)
+{
+    (void)context;
+    CoveSearchBuffer *buffer = (CoveSearchBuffer *)opaque;
+    if (quadCount <= 0) {
+        return 0;
+    }
+    if (buffer->quadCount > 1000000 || quadCount > 1000000 - buffer->quadCount) {
+        buffer->allocationFailed = 1;
+        return 1;
+    }
+
+    int required = buffer->quadCount + quadCount;
+    if (required > buffer->quadCapacity) {
+        int capacity = buffer->quadCapacity == 0 ? 64 : buffer->quadCapacity;
+        while (capacity < required) {
+            capacity *= 2;
+        }
+        fz_quad *expandedQuads = (fz_quad *)realloc(buffer->quads, (size_t)capacity * sizeof(fz_quad));
+        if (expandedQuads == NULL) {
+            buffer->allocationFailed = 1;
+            return 1;
+        }
+        buffer->quads = expandedQuads;
+        int *expandedMarks = (int *)realloc(buffer->hitMarks, (size_t)capacity * sizeof(int));
+        if (expandedMarks == NULL) {
+            buffer->allocationFailed = 1;
+            return 1;
+        }
+        buffer->hitMarks = expandedMarks;
+        buffer->quadCapacity = capacity;
+    }
+
+    for (int index = 0; index < quadCount; index++) {
+        buffer->quads[buffer->quadCount + index] = quads[index];
+        buffer->hitMarks[buffer->quadCount + index] = buffer->hitCount;
+    }
+    buffer->quadCount = required;
+    buffer->hitCount += 1;
+    return 0;
+}
+
+static void CoveFreeSearchBuffer(CoveSearchBuffer *buffer)
+{
+    free(buffer->quads);
+    free(buffer->hitMarks);
+    memset(buffer, 0, sizeof(*buffer));
+}
+
+// This function deliberately contains no Objective-C or C++ objects with
+// destructors. The callback uses C allocation so fz_try/fz_catch remains safe.
+static BOOL CoveSearchPage(fz_context *context,
+                           fz_document *document,
+                           NSInteger index,
+                           const char *query,
+                           CoveSearchBuffer *bufferOut,
+                           fz_rect *pageBoundsOut,
+                           char *errorBuffer,
+                           size_t errorBufferSize)
+{
+    fz_page *page = NULL;
+    fz_stext_page *text = NULL;
+    fz_rect pageBounds = fz_empty_rect;
+    CoveSearchBuffer buffer;
+    memset(&buffer, 0, sizeof(buffer));
+
+    fz_var(page);
+    fz_var(text);
+    fz_var(pageBounds);
+    fz_var(buffer.quads);
+    fz_var(buffer.hitMarks);
+    fz_var(buffer.quadCount);
+    fz_var(buffer.quadCapacity);
+    fz_var(buffer.hitCount);
+    fz_var(buffer.allocationFailed);
+
+    fz_try(context)
+    {
+        page = fz_load_page(context, document, (int)index);
+        pageBounds = fz_bound_page(context, page);
+        text = fz_new_stext_page_from_page(context, page, NULL);
+        fz_search_stext_page_cb(context, text, query, CoveCollectSearchHit, &buffer);
+    }
+    fz_always(context)
+    {
+        fz_drop_stext_page(context, text);
+        fz_drop_page(context, page);
+    }
+    fz_catch(context)
+    {
+        CoveFreeSearchBuffer(&buffer);
+        snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+        return NO;
+    }
+
+    if (buffer.allocationFailed) {
+        CoveFreeSearchBuffer(&buffer);
+        snprintf(errorBuffer, errorBufferSize, "Too many search hits or insufficient memory.");
+        return NO;
+    }
+
+    *bufferOut = buffer;
+    *pageBoundsOut = pageBounds;
+    return YES;
+}
+
+static BOOL CoveLoadOutline(fz_context *context,
+                            fz_document *document,
+                            fz_outline **outlineOut,
+                            char *errorBuffer,
+                            size_t errorBufferSize)
+{
+    fz_outline *outline = NULL;
+    fz_var(outline);
+    fz_try(context)
+    {
+        outline = fz_load_outline(context, document);
+    }
+    fz_catch(context)
+    {
+        snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+        fz_drop_outline(context, outline);
+        return NO;
+    }
+    *outlineOut = outline;
+    return YES;
+}
+
+static BOOL CoveLoadLinks(fz_context *context,
+                          fz_document *document,
+                          NSInteger index,
+                          fz_link **linksOut,
+                          fz_rect *pageBoundsOut,
+                          char *errorBuffer,
+                          size_t errorBufferSize)
+{
+    fz_page *page = NULL;
+    fz_link *links = NULL;
+    fz_rect pageBounds = fz_empty_rect;
+    fz_var(page);
+    fz_var(links);
+    fz_var(pageBounds);
+    fz_try(context)
+    {
+        page = fz_load_page(context, document, (int)index);
+        pageBounds = fz_bound_page(context, page);
+        links = fz_load_links(context, page);
+    }
+    fz_always(context)
+    {
+        fz_drop_page(context, page);
+    }
+    fz_catch(context)
+    {
+        snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+        fz_drop_link(context, links);
+        return NO;
+    }
+    *linksOut = links;
+    *pageBoundsOut = pageBounds;
+    return YES;
+}
+
+static BOOL CovePageBounds(fz_context *context,
+                           fz_document *document,
+                           NSInteger index,
+                           fz_rect *boundsOut,
+                           char *errorBuffer,
+                           size_t errorBufferSize)
+{
+    fz_page *page = NULL;
+    fz_rect bounds = fz_empty_rect;
+    fz_var(page);
+    fz_var(bounds);
+    fz_try(context)
+    {
+        page = fz_load_page(context, document, (int)index);
+        bounds = fz_bound_page(context, page);
+    }
+    fz_always(context)
+    {
+        fz_drop_page(context, page);
+    }
+    fz_catch(context)
+    {
+        snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+        return NO;
+    }
+    *boundsOut = bounds;
+    return YES;
+}
+
+static NSInteger CovePageNumber(fz_context *context, fz_document *document, fz_location location)
+{
+    NSInteger number = -1;
+    fz_var(number);
+    fz_try(context)
+    {
+        number = fz_page_number_from_location(context, document, location);
+    }
+    fz_catch(context)
+    {
+        return -1;
+    }
+    return number;
+}
+
+static BOOL CoveResolveLink(fz_context *context,
+                            fz_document *document,
+                            const char *uri,
+                            fz_link_dest *destinationOut,
+                            NSInteger *pageIndexOut,
+                            char *errorBuffer,
+                            size_t errorBufferSize)
+{
+    fz_link_dest destination = fz_make_link_dest_none();
+    NSInteger pageIndex = -1;
+    fz_var(destination);
+    fz_var(pageIndex);
+    fz_try(context)
+    {
+        destination = fz_resolve_link_dest(context, document, uri);
+        if (destination.loc.chapter >= 0 && destination.loc.page >= 0) {
+            pageIndex = fz_page_number_from_location(context, document, destination.loc);
+        }
+    }
+    fz_catch(context)
+    {
+        snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+        return NO;
+    }
+    *destinationOut = destination;
+    *pageIndexOut = pageIndex;
+    return YES;
+}
+
+typedef struct
+{
+    fz_quad *quads;
+    int quadCount;
+    char *text;
+    fz_rect pageBounds;
+} CoveSelectionBuffer;
+
+static void CoveFreeSelectionBuffer(fz_context *context, CoveSelectionBuffer *buffer)
+{
+    free(buffer->quads);
+    if (buffer->text != NULL) {
+        fz_free(context, buffer->text);
+    }
+    memset(buffer, 0, sizeof(*buffer));
+}
+
+static BOOL CoveSelectText(fz_context *context,
+                           fz_document *document,
+                           NSInteger index,
+                           CGPoint startPoint,
+                           CGPoint endPoint,
+                           CoveSelectionBuffer *selectionOut,
+                           char *errorBuffer,
+                           size_t errorBufferSize)
+{
+    const int maximumQuads = 16384;
+    fz_page *page = NULL;
+    fz_stext_page *text = NULL;
+    CoveSelectionBuffer selection;
+    memset(&selection, 0, sizeof(selection));
+
+    fz_var(page);
+    fz_var(text);
+    fz_var(selection.quads);
+    fz_var(selection.quadCount);
+    fz_var(selection.text);
+    fz_var(selection.pageBounds);
+
+    fz_try(context)
+    {
+        page = fz_load_page(context, document, (int)index);
+        selection.pageBounds = fz_bound_page(context, page);
+        text = fz_new_stext_page_from_page(context, page, NULL);
+        selection.quads = (fz_quad *)calloc((size_t)maximumQuads, sizeof(fz_quad));
+        if (selection.quads == NULL) {
+            fz_throw(context, FZ_ERROR_SYSTEM, "Unable to allocate text-selection geometry.");
+        }
+        fz_point start = fz_make_point((float)startPoint.x, (float)startPoint.y);
+        fz_point end = fz_make_point((float)endPoint.x, (float)endPoint.y);
+        selection.quadCount = fz_highlight_selection(
+            context, text, start, end, selection.quads, maximumQuads);
+        selection.text = fz_copy_selection(context, text, start, end, 0);
+    }
+    fz_always(context)
+    {
+        fz_drop_stext_page(context, text);
+        fz_drop_page(context, page);
+    }
+    fz_catch(context)
+    {
+        CoveFreeSelectionBuffer(context, &selection);
+        snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+        return NO;
+    }
+
+    if (selection.quadCount >= maximumQuads) {
+        CoveFreeSelectionBuffer(context, &selection);
+        snprintf(errorBuffer, errorBufferSize, "The text selection is too large to display safely.");
+        return NO;
+    }
+    *selectionOut = selection;
+    return YES;
+}
+
 static CGImageRef CoveCreateCGImage(fz_pixmap *pixmap)
 {
     if (pixmap == NULL || pixmap->n != 3 || pixmap->w <= 0 || pixmap->h <= 0) {
@@ -175,6 +503,176 @@ static NSError *CoveDocumentMakeError(CoveDocumentError code, NSString *message)
     return [NSError errorWithDomain:CoveDocumentErrorDomain
                                code:code
                            userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+@implementation CoveSearchQuad
+
+- (instancetype)initWithUpperLeft:(CGPoint)upperLeft
+                       upperRight:(CGPoint)upperRight
+                         lowerLeft:(CGPoint)lowerLeft
+                        lowerRight:(CGPoint)lowerRight
+{
+    self = [super init];
+    if (self != nil) {
+        _upperLeft = upperLeft;
+        _upperRight = upperRight;
+        _lowerLeft = lowerLeft;
+        _lowerRight = lowerRight;
+    }
+    return self;
+}
+
+@end
+
+@implementation CoveSearchMatch
+
+- (instancetype)initWithPageIndex:(NSInteger)pageIndex
+                       pageBounds:(CGRect)pageBounds
+                            quads:(NSArray<CoveSearchQuad *> *)quads
+{
+    self = [super init];
+    if (self != nil) {
+        _pageIndex = pageIndex;
+        _pageBounds = pageBounds;
+        _quads = [quads copy];
+    }
+    return self;
+}
+
+@end
+
+@implementation CoveLinkDestination
+
+- (instancetype)initWithPageIndex:(NSInteger)pageIndex
+                            point:(CGPoint)point
+                      hasPosition:(BOOL)hasPosition
+                         external:(BOOL)external
+{
+    self = [super init];
+    if (self != nil) {
+        _pageIndex = pageIndex;
+        _point = point;
+        _hasPosition = hasPosition;
+        _external = external;
+    }
+    return self;
+}
+
+@end
+
+@implementation CoveOutlineItem
+
+- (instancetype)initWithTitle:(NSString *)title
+                          uri:(NSString *)uri
+                    pageIndex:(NSInteger)pageIndex
+                         open:(BOOL)open
+                     children:(NSArray<CoveOutlineItem *> *)children
+{
+    self = [super init];
+    if (self != nil) {
+        _title = [title copy];
+        _uri = [uri copy];
+        _pageIndex = pageIndex;
+        _open = open;
+        _children = [children copy];
+    }
+    return self;
+}
+
+@end
+
+@implementation CovePageLink
+
+- (instancetype)initWithPageIndex:(NSInteger)pageIndex
+                       pageBounds:(CGRect)pageBounds
+                           bounds:(CGRect)bounds
+                              uri:(NSString *)uri
+                         external:(BOOL)external
+{
+    self = [super init];
+    if (self != nil) {
+        _pageIndex = pageIndex;
+        _pageBounds = pageBounds;
+        _bounds = bounds;
+        _uri = [uri copy];
+        _external = external;
+    }
+    return self;
+}
+
+@end
+
+@implementation CoveTextSelection
+
+- (instancetype)initWithPageIndex:(NSInteger)pageIndex
+                       pageBounds:(CGRect)pageBounds
+                       startPoint:(CGPoint)startPoint
+                         endPoint:(CGPoint)endPoint
+                            quads:(NSArray<CoveSearchQuad *> *)quads
+                             text:(NSString *)text
+{
+    self = [super init];
+    if (self != nil) {
+        _pageIndex = pageIndex;
+        _pageBounds = pageBounds;
+        _startPoint = startPoint;
+        _endPoint = endPoint;
+        _quads = [quads copy];
+        _text = [text copy];
+    }
+    return self;
+}
+
+@end
+
+static NSString *CoveStringFromUTF8(const char *value)
+{
+    if (value == NULL) {
+        return @"";
+    }
+    return [NSString stringWithUTF8String:value] ?: @"";
+}
+
+static CGRect CoveCGRectFromRect(fz_rect rect)
+{
+    return CGRectMake(rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0);
+}
+
+static NSArray<CoveSearchQuad *> *CoveQuadsFromBuffer(const fz_quad *quads, int count)
+{
+    NSMutableArray<CoveSearchQuad *> *values = [[NSMutableArray alloc] initWithCapacity:(NSUInteger)count];
+    for (int index = 0; index < count; index++) {
+        fz_quad quad = quads[index];
+        CoveSearchQuad *value = [[CoveSearchQuad alloc]
+            initWithUpperLeft:CGPointMake(quad.ul.x, quad.ul.y)
+            upperRight:CGPointMake(quad.ur.x, quad.ur.y)
+            lowerLeft:CGPointMake(quad.ll.x, quad.ll.y)
+            lowerRight:CGPointMake(quad.lr.x, quad.lr.y)];
+        [values addObject:value];
+    }
+    return values;
+}
+
+static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
+                                                       fz_document *document,
+                                                       fz_outline *outline)
+{
+    NSMutableArray<CoveOutlineItem *> *items = [[NSMutableArray alloc] init];
+    for (fz_outline *node = outline; node != NULL; node = node->next) {
+        NSInteger pageIndex = -1;
+        if (node->page.chapter >= 0 && node->page.page >= 0) {
+            pageIndex = CovePageNumber(context, document, node->page);
+        }
+        NSArray<CoveOutlineItem *> *children = CoveConvertOutline(context, document, node->down);
+        CoveOutlineItem *item = [[CoveOutlineItem alloc]
+            initWithTitle:CoveStringFromUTF8(node->title)
+            uri:CoveStringFromUTF8(node->uri)
+            pageIndex:pageIndex
+            open:node->is_open != 0
+            children:children];
+        [items addObject:item];
+    }
+    return items;
 }
 
 @implementation CoveDocument {
@@ -323,6 +821,257 @@ static NSError *CoveDocumentMakeError(CoveDocumentError code, NSString *message)
         *error = CoveDocumentMakeError(CoveDocumentErrorEngine, @"Unable to create an independent CGImage.");
     }
     return image;
+}
+
+- (NSArray<CoveSearchMatch *> *)searchPageAtIndex:(NSInteger)index
+                                            query:(NSString *)query
+                                            error:(NSError **)error
+{
+    if (_context == NULL || _document == NULL) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
+        }
+        return nil;
+    }
+    if (index < 0 || index >= _pageCount) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorInvalidPage, @"The page index is out of range.");
+        }
+        return nil;
+    }
+    const char *utf8Query = query.UTF8String;
+    if (query.length == 0 || utf8Query == NULL || utf8Query[0] == '\0') {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorInvalidQuery, @"The search query is empty.");
+        }
+        return nil;
+    }
+
+    CoveSearchBuffer buffer;
+    fz_rect pageBounds = fz_empty_rect;
+    char errorMessage[2048] = {0};
+    BOOL searched = CoveSearchPage(_context,
+                                   _document,
+                                   index,
+                                   utf8Query,
+                                   &buffer,
+                                   &pageBounds,
+                                   errorMessage,
+                                   sizeof(errorMessage));
+    if (!searched) {
+        if (error != NULL) {
+            NSString *message = [NSString stringWithUTF8String:errorMessage] ?: @"MuPDF could not search the page.";
+            *error = CoveDocumentMakeError(CoveDocumentErrorEngine, message);
+        }
+        return nil;
+    }
+
+    CGRect bounds = CGRectMake(pageBounds.x0,
+                               pageBounds.y0,
+                               pageBounds.x1 - pageBounds.x0,
+                               pageBounds.y1 - pageBounds.y0);
+    NSMutableArray<CoveSearchMatch *> *matches = [[NSMutableArray alloc] init];
+    int quadIndex = 0;
+    while (quadIndex < buffer.quadCount) {
+        int hitMark = buffer.hitMarks[quadIndex];
+        NSMutableArray<CoveSearchQuad *> *quads = [[NSMutableArray alloc] init];
+        while (quadIndex < buffer.quadCount && buffer.hitMarks[quadIndex] == hitMark) {
+            fz_quad quad = buffer.quads[quadIndex];
+            CoveSearchQuad *value = [[CoveSearchQuad alloc]
+                initWithUpperLeft:CGPointMake(quad.ul.x, quad.ul.y)
+                upperRight:CGPointMake(quad.ur.x, quad.ur.y)
+                lowerLeft:CGPointMake(quad.ll.x, quad.ll.y)
+                lowerRight:CGPointMake(quad.lr.x, quad.lr.y)];
+            [quads addObject:value];
+            quadIndex += 1;
+        }
+        CoveSearchMatch *match = [[CoveSearchMatch alloc] initWithPageIndex:index
+                                                                 pageBounds:bounds
+                                                                      quads:quads];
+        [matches addObject:match];
+    }
+    CoveFreeSearchBuffer(&buffer);
+    return matches;
+}
+
+- (CGRect)pageBoundsAtIndex:(NSInteger)index error:(NSError **)error
+{
+    if (_context == NULL || _document == NULL) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
+        }
+        return CGRectZero;
+    }
+    if (index < 0 || index >= _pageCount) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorInvalidPage, @"The page index is out of range.");
+        }
+        return CGRectZero;
+    }
+    fz_rect bounds = fz_empty_rect;
+    char errorMessage[2048] = {0};
+    BOOL measured = CovePageBounds(_context, _document, index, &bounds, errorMessage, sizeof(errorMessage));
+    if (!measured) {
+        if (error != NULL) {
+            NSString *message = [NSString stringWithUTF8String:errorMessage] ?: @"MuPDF could not measure the page.";
+            *error = CoveDocumentMakeError(CoveDocumentErrorEngine, message);
+        }
+        return CGRectZero;
+    }
+    return CoveCGRectFromRect(bounds);
+}
+
+- (NSArray<CoveOutlineItem *> *)outlineWithError:(NSError **)error
+{
+    if (_context == NULL || _document == NULL) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
+        }
+        return nil;
+    }
+    fz_outline *outline = NULL;
+    char errorMessage[2048] = {0};
+    BOOL loaded = CoveLoadOutline(_context, _document, &outline, errorMessage, sizeof(errorMessage));
+    if (!loaded) {
+        if (error != NULL) {
+            NSString *message = [NSString stringWithUTF8String:errorMessage] ?: @"MuPDF could not load the outline.";
+            *error = CoveDocumentMakeError(CoveDocumentErrorEngine, message);
+        }
+        return nil;
+    }
+    NSArray<CoveOutlineItem *> *items = CoveConvertOutline(_context, _document, outline);
+    fz_drop_outline(_context, outline);
+    return items;
+}
+
+- (NSArray<CovePageLink *> *)linksOnPageAtIndex:(NSInteger)index error:(NSError **)error
+{
+    if (_context == NULL || _document == NULL) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
+        }
+        return nil;
+    }
+    if (index < 0 || index >= _pageCount) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorInvalidPage, @"The page index is out of range.");
+        }
+        return nil;
+    }
+
+    fz_link *links = NULL;
+    fz_rect pageBounds = fz_empty_rect;
+    char errorMessage[2048] = {0};
+    BOOL loaded = CoveLoadLinks(
+        _context, _document, index, &links, &pageBounds, errorMessage, sizeof(errorMessage));
+    if (!loaded) {
+        if (error != NULL) {
+            NSString *message = [NSString stringWithUTF8String:errorMessage] ?: @"MuPDF could not load page links.";
+            *error = CoveDocumentMakeError(CoveDocumentErrorEngine, message);
+        }
+        return nil;
+    }
+
+    NSMutableArray<CovePageLink *> *values = [[NSMutableArray alloc] init];
+    for (fz_link *link = links; link != NULL; link = link->next) {
+        NSString *uri = CoveStringFromUTF8(link->uri);
+        CovePageLink *value = [[CovePageLink alloc]
+            initWithPageIndex:index
+            pageBounds:CoveCGRectFromRect(pageBounds)
+            bounds:CoveCGRectFromRect(link->rect)
+            uri:uri
+            external:fz_is_external_link(_context, link->uri) != 0];
+        [values addObject:value];
+    }
+    fz_drop_link(_context, links);
+    return values;
+}
+
+- (CoveLinkDestination *)resolveLinkDestination:(NSString *)uri error:(NSError **)error
+{
+    if (_context == NULL || _document == NULL) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
+        }
+        return nil;
+    }
+    const char *utf8URI = uri.UTF8String;
+    if (utf8URI == NULL || utf8URI[0] == '\0') {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorInvalidURL, @"The link destination is empty.");
+        }
+        return nil;
+    }
+
+    fz_link_dest destination = fz_make_link_dest_none();
+    NSInteger pageIndex = -1;
+    char errorMessage[2048] = {0};
+    BOOL resolved = CoveResolveLink(
+        _context, _document, utf8URI, &destination, &pageIndex, errorMessage, sizeof(errorMessage));
+    if (!resolved) {
+        if (error != NULL) {
+            NSString *message = [NSString stringWithUTF8String:errorMessage] ?: @"MuPDF could not resolve the link.";
+            *error = CoveDocumentMakeError(CoveDocumentErrorEngine, message);
+        }
+        return nil;
+    }
+    BOOL hasPosition = destination.type == FZ_LINK_DEST_XYZ
+        && std::isfinite(destination.x) && std::isfinite(destination.y);
+    return [[CoveLinkDestination alloc]
+        initWithPageIndex:pageIndex
+        point:CGPointMake(destination.x, destination.y)
+        hasPosition:hasPosition
+        external:fz_is_external_link(_context, utf8URI) != 0];
+}
+
+- (CoveTextSelection *)selectTextAtIndex:(NSInteger)index
+                               fromPoint:(CGPoint)startPoint
+                                 toPoint:(CGPoint)endPoint
+                                   error:(NSError **)error
+{
+    if (_context == NULL || _document == NULL) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
+        }
+        return nil;
+    }
+    if (index < 0 || index >= _pageCount) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorInvalidPage, @"The page index is out of range.");
+        }
+        return nil;
+    }
+    if (!std::isfinite(startPoint.x) || !std::isfinite(startPoint.y)
+        || !std::isfinite(endPoint.x) || !std::isfinite(endPoint.y)) {
+        if (error != NULL) {
+            *error = CoveDocumentMakeError(CoveDocumentErrorInvalidSelection, @"The selection coordinates are invalid.");
+        }
+        return nil;
+    }
+
+    CoveSelectionBuffer selection;
+    memset(&selection, 0, sizeof(selection));
+    char errorMessage[2048] = {0};
+    BOOL selected = CoveSelectText(
+        _context, _document, index, startPoint, endPoint, &selection, errorMessage, sizeof(errorMessage));
+    if (!selected) {
+        if (error != NULL) {
+            NSString *message = [NSString stringWithUTF8String:errorMessage] ?: @"MuPDF could not select text.";
+            *error = CoveDocumentMakeError(CoveDocumentErrorEngine, message);
+        }
+        return nil;
+    }
+
+    NSString *text = CoveStringFromUTF8(selection.text);
+    CoveTextSelection *value = [[CoveTextSelection alloc]
+        initWithPageIndex:index
+        pageBounds:CoveCGRectFromRect(selection.pageBounds)
+        startPoint:startPoint
+        endPoint:endPoint
+        quads:CoveQuadsFromBuffer(selection.quads, selection.quadCount)
+        text:text];
+    CoveFreeSelectionBuffer(_context, &selection);
+    return value;
 }
 
 - (void)close

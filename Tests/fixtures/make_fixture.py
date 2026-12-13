@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
-"""Generate tiny, valid PDFs used by the P0/P1 smoke tests."""
+"""Generate tiny, valid PDFs used by the Core and reader smoke tests."""
 
 import argparse
 from pathlib import Path
 
 
-def page_content(page_number: int) -> bytes:
+def page_content(page_number: int, navigation: bool = False) -> bytes:
     subtitle = (
         "P0 universal static-library smoke test"
         if page_number == 1
         else f"P1 continuous-scroll fixture - page {page_number}"
     )
+    link_content = """BT
+/F1 12 Tf
+0.10 0.10 0.10 rg
+36 72 Td
+(Go to page 3) Tj
+0 -24 Td
+(Example website) Tj
+ET
+""" if navigation and page_number == 1 else ""
     return f"""0.92 0.94 0.96 rg
 0 0 360 220 re f
 BT
@@ -22,26 +31,38 @@ BT
 0 -32 Td
 ({subtitle}) Tj
 ET
-0.20 0.50 0.80 rg
+{link_content}0.20 0.50 0.80 rg
 36 42 288 4 re f
 """.encode("ascii")
 
 
-def make_pdf(page_count: int) -> bytes:
+def make_pdf(page_count: int, navigation: bool = False) -> bytes:
     font_object = 3 + page_count * 2
+    outline_root = font_object + 1
+    chapter_one = font_object + 2
+    section_one = font_object + 3
+    chapter_two = font_object + 4
+    internal_link = font_object + 5
+    external_link = font_object + 6
     kids = " ".join(f"{3 + index * 2} 0 R" for index in range(page_count))
+    outline_entry = f" /Outlines {outline_root} 0 R /PageMode /UseOutlines" if navigation else ""
     objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Catalog /Pages 2 0 R{outline_entry} >>".encode("ascii"),
         f"<< /Type /Pages /Kids [{kids}] /Count {page_count} >>".encode("ascii"),
     ]
 
     for index in range(page_count):
-        content = page_content(index + 1)
+        content = page_content(index + 1, navigation=navigation)
         content_object = 4 + index * 2
+        annotations = (
+            f" /Annots [{internal_link} 0 R {external_link} 0 R]"
+            if navigation and index == 0
+            else ""
+        )
         objects.append(
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 220] "
             f"/Resources << /Font << /F1 {font_object} 0 R >> >> "
-            f"/Contents {content_object} 0 R >>".encode("ascii")
+            f"/Contents {content_object} 0 R{annotations} >>".encode("ascii")
         )
         objects.append(
             b"<< /Length " + str(len(content)).encode("ascii") + b" >>\nstream\n"
@@ -50,6 +71,22 @@ def make_pdf(page_count: int) -> bytes:
         )
 
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    if navigation:
+        second_page = 5
+        third_page = 7
+        objects.extend([
+            f"<< /Type /Outlines /First {chapter_one} 0 R /Last {chapter_two} 0 R /Count 3 >>".encode("ascii"),
+            f"<< /Title (Chapter 1) /Parent {outline_root} 0 R /Next {chapter_two} 0 R "
+            f"/First {section_one} 0 R /Last {section_one} 0 R /Count 1 /Dest [3 0 R /Fit] >>".encode("ascii"),
+            f"<< /Title (Section 1.1) /Parent {chapter_one} 0 R "
+            f"/Dest [{second_page} 0 R /XYZ 36 200 null] >>".encode("ascii"),
+            f"<< /Title (Chapter 2) /Parent {outline_root} 0 R /Prev {chapter_one} 0 R "
+            f"/Dest [{third_page} 0 R /Fit] >>".encode("ascii"),
+            b"<< /Type /Annot /Subtype /Link /Rect [32 66 150 86] /Border [0 0 0] "
+            + f"/Dest [{third_page} 0 R /XYZ 36 200 null] >>".encode("ascii"),
+            b"<< /Type /Annot /Subtype /Link /Rect [32 42 160 62] /Border [0 0 0] "
+            b"/A << /S /URI /URI (https://example.com) >> >>",
+        ])
 
     pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = [0]
@@ -73,6 +110,7 @@ def make_pdf(page_count: int) -> bytes:
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--pages", type=int, default=1)
+parser.add_argument("--navigation", action="store_true", help="Add an outline and internal/external links")
 parser.add_argument(
     "--output",
     type=Path,
@@ -81,8 +119,10 @@ parser.add_argument(
 args = parser.parse_args()
 if args.pages < 1:
     parser.error("--pages must be at least 1")
+if args.navigation and args.pages < 3:
+    parser.error("--navigation requires at least 3 pages")
 
-pdf_bytes = make_pdf(args.pages)
+pdf_bytes = make_pdf(args.pages, navigation=args.navigation)
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_bytes(pdf_bytes)
 print(f"Wrote {args.output} ({args.pages} pages, {len(pdf_bytes)} bytes)")

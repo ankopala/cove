@@ -15,6 +15,11 @@
 		A1000000000000000000002C /* CoveKeyHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000022 /* CoveKeyHandler.swift */; };
 		A1000000000000000000002D /* CoveCommandLine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* CoveCommandLine.swift */; };
 		A1000000000000000000002E /* CoveRenderScheduler.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000025 /* CoveRenderScheduler.mm */; };
+		A1000000000000000000002F /* CovePageCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000026 /* CovePageCache.swift */; };
+		A10000000000000000000030 /* CoveSearchSession.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000034 /* CoveSearchSession.mm */; };
+		A10000000000000000000031 /* CoveSearchBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000035 /* CoveSearchBar.swift */; };
+		A10000000000000000000032 /* CoveSearchGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000036 /* CoveSearchGeometry.swift */; };
+		A10000000000000000000038 /* CoveOutlineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000037 /* CoveOutlineView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -33,6 +38,12 @@
 		A10000000000000000000023 /* CoveCommandLine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveCommandLine.swift; sourceTree = "<group>"; };
 		A10000000000000000000024 /* CoveRenderScheduler.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CoveRenderScheduler.h; sourceTree = "<group>"; };
 		A10000000000000000000025 /* CoveRenderScheduler.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = CoveRenderScheduler.mm; sourceTree = "<group>"; };
+		A10000000000000000000026 /* CovePageCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CovePageCache.swift; sourceTree = "<group>"; };
+		A10000000000000000000033 /* CoveSearchSession.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CoveSearchSession.h; sourceTree = "<group>"; };
+		A10000000000000000000034 /* CoveSearchSession.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = CoveSearchSession.mm; sourceTree = "<group>"; };
+		A10000000000000000000035 /* CoveSearchBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveSearchBar.swift; sourceTree = "<group>"; };
+		A10000000000000000000036 /* CoveSearchGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveSearchGeometry.swift; sourceTree = "<group>"; };
+		A10000000000000000000037 /* CoveOutlineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveOutlineView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -70,6 +81,10 @@
 				A1000000000000000000000C /* CoveAppDelegate.swift */,
 				A1000000000000000000001E /* main.swift */,
 				A10000000000000000000020 /* CoveWindowController.swift */,
+				A10000000000000000000026 /* CovePageCache.swift */,
+				A10000000000000000000035 /* CoveSearchBar.swift */,
+				A10000000000000000000036 /* CoveSearchGeometry.swift */,
+				A10000000000000000000037 /* CoveOutlineView.swift */,
 				A10000000000000000000021 /* CoveScrollView.swift */,
 				A10000000000000000000022 /* CoveKeyHandler.swift */,
 				A10000000000000000000023 /* CoveCommandLine.swift */,
@@ -103,6 +118,7 @@
 			children = (
 				A10000000000000000000010 /* CoveDocument.h */,
 				A10000000000000000000024 /* CoveRenderScheduler.h */,
+				A10000000000000000000033 /* CoveSearchSession.h */,
 			);
 			path = include;
 			sourceTree = "<group>";
@@ -112,6 +128,7 @@
 			children = (
 				A10000000000000000000012 /* CoveDocument.mm */,
 				A10000000000000000000025 /* CoveRenderScheduler.mm */,
+				A10000000000000000000034 /* CoveSearchSession.mm */,
 			);
 			path = src;
 			sourceTree = "<group>";
@@ -192,6 +209,11 @@
 				A1000000000000000000002C /* CoveKeyHandler.swift in Sources */,
 				A1000000000000000000002D /* CoveCommandLine.swift in Sources */,
 				A1000000000000000000002E /* CoveRenderScheduler.mm in Sources */,
+				A1000000000000000000002F /* CovePageCache.swift in Sources */,
+				A10000000000000000000030 /* CoveSearchSession.mm in Sources */,
+				A10000000000000000000031 /* CoveSearchBar.swift in Sources */,
+				A10000000000000000000032 /* CoveSearchGeometry.swift in Sources */,
+				A10000000000000000000038 /* CoveOutlineView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

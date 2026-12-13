@@ -267,6 +267,35 @@ P1 实施记录（2026-12-07）：
 - 搜索 500 页文档 < 1.5s，命中可跳转
 - 关闭再打开，位置还原到同一页同一偏移
 
+P2a 实施记录（2026-12-08）：
+- 新增 `CovePageCache`：每文档窗口独立、按 `CGImage.bytesPerRow × height` 计费的 96MB 字节预算 LRU；key 包含页码、0.25 步长 zoom bucket、旋转和屏幕 scale。双向链表前向指针为 weak，避免节点环。
+- 阅读控制器可见页优先，前后各预取 2 页；缓存命中直接上屏，未命中走原有代际调度。离屏 page layer 释放图片引用，页码 `CATextLayer` 仅在预取范围内且无图片时懒创建。
+- 页面 view 使用 layer-hosting（先赋 `CALayer` 再 `wantsLayer`），根文档不做 layer-backed；每个 MuPDF context 的 store 限制为 32MB（主文档 + 两个 worker 共 96MB）。
+- 自动验收通过：LRU 命中/顺序/替换/淘汰/清空/缩放量化；Core 渲染、scheduler 与代际取消、120 次窗口 resize、140 次跨页滚动扫过 1000 页 fixture。
+- 1000 页滚动最终峰值 RSS 413,319,168 bytes（约 394.2MiB），peak memory footprint 350,340,248 bytes（约 334.1MiB）；Release universal 构建和签名通过。
+- 截至 P2a 尚未实现 display-list 缓存、搜索、目录、链接、文本选择、阅读位置恢复和多格式；复杂真实文档的视觉流畅度与内存仍需人工验收。
+
+P2b 实施记录（2026-12-08）：
+- `CoveDocument` 使用 `fz_new_stext_page_from_page` + `fz_search_stext_page_cb` 提取大小写不敏感命中；每次命中保留多个 quads 与原始 page bounds，C 回调动态收集数据，不让 ARC 对象生命周期跨入 `fz_try/fz_catch`。
+- `CoveSearchSession` 使用单 worker 独立 document/context 顺序扫描；逐页主线程回调、代际取消和过期结果丢弃。取消在页面之间生效，不打断正在提取的单页。
+- AppKit 搜索栏支持 ⌘F、⌘G/⇧⌘G、结果菜单、逐页进度与延迟输入搜索；首个命中自动定位，按命中纵向位置滚动，当前命中橙色/其他黄色半透明 quads 高亮。高亮仅挂可见页，并随缩放、旋转重算。结果菜单最多每 200ms 更新，完成时强制更新。
+- 自动验收通过：英文 `MuPDF`、真实中文 PDF 的 22 处「雅安」、无命中与大小写测试、0/90/180/270° 坐标边界；2×/90° 英文和中文高亮 PNG 已实际查看且位置吻合。
+- 500 页后台搜索含回调约 114.5–118.3ms（预算 1500ms），旧代际无回调；真实 AppKit 窗口完成第 500/1000 页跳转、结果切换、旋转和缩放；499 处结果的菜单/导航路径通过。
+- 1000 页搜索窗口峰值 RSS 357,662,720 bytes（约 341.1MiB）；最终 1000 页滚动回归峰值 RSS 434,634,752 bytes（约 414.4MiB），均低于 500MB。Address Sanitizer 真实窗口搜索/高亮测试通过。
+- 无文本层的扫描 PDF 需要 OCR，当前会返回无命中。display-list 缓存、目录、内链、文本选择、阅读位置恢复和多格式仍待后续阶段。
+- Pinch 交互修正：手势中使用 `NSScrollView` 原生连续 magnification，不在每个事件量化 zoom、清图或提交渲染；结束/取消阶段恢复原生倍率为 1，按 viewport 锚点重排并只提交一次高清渲染。旧 `CGImage` 通过 `contentsGravity = .resize` 保留到新图到达。预览倍率下 viewport offset 必须乘回 magnification，避免提交后坐标偏移。
+- `--reader-pinch-stress-test` 验证 60 帧预览零渲染、单次结束提交、锚点误差 0.0220（阈值 0.03）、缩小及未跨量化阈值不渲染；按钮缩放、搜索高亮、窗口 resize 与长文档回归一并复测。最终 1000 页滚动峰值 RSS 410,009,600 bytes（约 391.0MiB）。
+
+P2c 实施记录（2026-12-08）：
+- `CoveDocument` 新增 `fz_load_outline`、`fz_load_links`、`fz_resolve_link_dest`、原始 page bounds 和 `fz_highlight_selection` / `fz_copy_selection` 封装；目录树、链接 URI、目标页/坐标和选择文本均独立复制到 Objective-C 对象，C 缓冲区在转换后释放，不让 ARC 对象进入 `fz_try/fz_catch`。
+- 新增可切换的层级目录侧栏（⌘Shift+D），首次打开时才加载 outline；页链接与 page bounds 仅在页面可见时加载。内链支持页码和 XYZ 目标定位，HTTP(S)/mailto 交给系统打开，其他外部 scheme 忽略。
+- 鼠标拖拽支持单页内跨行选择，⌘A 选择当前页，⌘C 复制；选择 quads 与搜索高亮分层，旋转/缩放只重算显示坐标，仅保留一页选择。复制/全选保留 AppKit responder chain，不破坏搜索框文本编辑。
+- 修正当前页判定为可见面积最大页，避免跨页滚动时页码停留于前一页；旋转后恢复当前页，避免页面长宽交换造成阅读位置漂移。
+- 专用 3 页 fixture 验证嵌套目录、内部/外部链接、目标解析、整页文本和 0/90/180/270° 坐标往返。英文选择精确复制 `MuPDF`（5 UTF-8 bytes），真实中文 PDF 精确复制「雅安」（6 bytes）；2×/90° 选择高亮 PNG 已查看，英文不再误扩为整行，中文位置吻合。
+- 真实 AppKit 窗口回归通过目录侧栏、链接 hit test、内链跳页、90° 旋转选择、剪贴板、全页选择和 resize；搜索（500 页含回调 125.1ms）、cache、scheduler、pinch（锚点误差 0.0222）、120 次窗口 resize 全部通过。Address Sanitizer 同路径通过。
+- 1000 页滚动最终峰值 RSS 428,244,992 bytes（约 408.4MiB），peak memory footprint 354,501,880 bytes（约 338.1MiB）；Release universal 构建和签名通过。
+- 当前选择一次限一页，扫描 PDF 仍需 OCR；display-list 缓存、阅读位置恢复和多格式仍待后续阶段。
+
 ### P3 — 像个工具（标签页、快捷键、设置）
 
 任务：

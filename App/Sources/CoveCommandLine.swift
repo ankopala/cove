@@ -12,6 +12,16 @@ enum CoveCommandLine {
             return coreRenderTest(arguments: arguments)
         case "--scheduler-smoke-test":
             return schedulerSmokeTest(arguments: arguments)
+        case "--core-search-test":
+            return coreSearchTest(arguments: arguments)
+        case "--core-navigation-test":
+            return coreNavigationTest(arguments: arguments)
+        case "--core-selection-test":
+            return coreSelectionTest(arguments: arguments)
+        case "--search-smoke-test":
+            return searchSmokeTest(arguments: arguments)
+        case "--cache-smoke-test":
+            return cacheSmokeTest(arguments: arguments)
         case "--benchmark":
             return benchmark(arguments: arguments)
         default:
@@ -138,6 +148,425 @@ enum CoveCommandLine {
             FileHandle.standardError.write(Data("Scheduler setup failed: \(error.localizedDescription)\n".utf8))
             return EXIT_FAILURE
         }
+    }
+
+    private static func coreSearchTest(arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
+        guard arguments.indices.contains(3), !arguments[3].isEmpty else {
+            FileHandle.standardError.write(Data("--core-search-test requires a query.\n".utf8))
+            return EXIT_FAILURE
+        }
+        let query = arguments[3]
+
+        do {
+            let document = try CoveDocument(contentsOf: URL(fileURLWithPath: input))
+            let start = Date()
+            var matches: [CoveSearchMatch] = []
+            for page in 0..<Int(document.pageCount) {
+                let pageMatches = try document.searchPage(at: page, query: query)
+                matches.append(contentsOf: pageMatches)
+            }
+            guard !matches.isEmpty else {
+                FileHandle.standardError.write(Data("Core search found no matches for \(query).\n".utf8))
+                return EXIT_FAILURE
+            }
+
+            for match in matches {
+                guard !match.quads.isEmpty, match.pageBounds.width > 0, match.pageBounds.height > 0 else {
+                    FileHandle.standardError.write(Data("Core search returned invalid match geometry.\n".utf8))
+                    return EXIT_FAILURE
+                }
+                for rotation in [0, 90, 180, 270] {
+                    let pageBounds = CoveSearchGeometry.rotatedPageBounds(match.pageBounds, rotation: rotation)
+                    let bounds = CoveSearchGeometry.displayBounds(for: match, rotation: rotation)
+                    guard bounds.minX >= -1, bounds.minY >= -1,
+                          bounds.maxX <= pageBounds.width + 1,
+                          bounds.maxY <= pageBounds.height + 1 else {
+                        FileHandle.standardError.write(Data("Search highlight escaped rotated page bounds at \(rotation)°: \(bounds) in \(pageBounds).\n".utf8))
+                        return EXIT_FAILURE
+                    }
+                }
+            }
+
+            let missing = try document.searchPage(
+                at: matches[0].pageIndex,
+                query: "Cove-Definitely-Not-Present-7F3A"
+            )
+            guard missing.isEmpty else {
+                FileHandle.standardError.write(Data("A missing query unexpectedly returned matches.\n".utf8))
+                return EXIT_FAILURE
+            }
+
+            if document.pageCount == 1, query.range(of: "[A-Za-z]", options: .regularExpression) != nil {
+                let lower = try document.searchPage(at: 0, query: query.lowercased())
+                guard lower.count == matches.count else {
+                    FileHandle.standardError.write(Data("Case-insensitive search counts differ.\n".utf8))
+                    return EXIT_FAILURE
+                }
+            }
+
+            if arguments.indices.contains(4) {
+                let match = matches[0]
+                let scale: CGFloat = 2
+                let rotation = 90
+                let image = try document.renderPage(at: match.pageIndex, scale: scale, rotation: rotation)
+                let pageMatches = matches.filter { $0.pageIndex == match.pageIndex }
+                let highlighted = try drawSearchHighlights(
+                    image: image,
+                    matches: pageMatches,
+                    scale: scale,
+                    rotation: rotation
+                )
+                let output = URL(fileURLWithPath: arguments[4])
+                try writePNG(highlighted, to: output)
+                print("CoveCore wrote search-highlight regression image to \(output.path)")
+            }
+
+            let milliseconds = Date().timeIntervalSince(start) * 1000
+            let quadCount = matches.reduce(0) { $0 + $1.quads.count }
+            print("CoveCore found \(matches.count) match(es), \(quadCount) quad(s) for '\(query)' in \(String(format: "%.1f", milliseconds)) ms; rotation geometry passed.")
+            return EXIT_SUCCESS
+        } catch {
+            FileHandle.standardError.write(Data("Core search failed: \(error.localizedDescription)\n".utf8))
+            return EXIT_FAILURE
+        }
+    }
+
+    private static func coreNavigationTest(arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
+        do {
+            let document = try CoveDocument(contentsOf: URL(fileURLWithPath: input))
+            let outline = try document.outline()
+            guard outline.count == 2,
+                  outline[0].title == "Chapter 1",
+                  outline[0].children.count == 1,
+                  outline[0].children[0].title == "Section 1.1",
+                  outline[0].children[0].pageIndex == 1,
+                  outline[1].pageIndex == 2 else {
+                return navigationTestFailure("Outline hierarchy, titles, or flattened page indices are incorrect.")
+            }
+
+            let destination = try document.resolveLinkDestination(outline[0].children[0].uri)
+            guard destination.pageIndex == 1, destination.hasPosition, !destination.isExternal else {
+                return navigationTestFailure("The outline destination did not resolve to page 2 with a position.")
+            }
+
+            let links = try document.linksOnPage(at: 0)
+            guard links.count == 2,
+                  let internalLink = links.first(where: { !$0.isExternal }),
+                  let externalLink = links.first(where: { $0.isExternal }),
+                  externalLink.uri == "https://example.com" else {
+                return navigationTestFailure("Internal/external page-link classification is incorrect.")
+            }
+            let linkDestination = try document.resolveLinkDestination(internalLink.uri)
+            guard linkDestination.pageIndex == 2, linkDestination.hasPosition else {
+                return navigationTestFailure("The internal page link did not resolve to page 3.")
+            }
+
+            let selection = try document.selectText(
+                at: 0,
+                from: CGPoint(x: 0, y: 0),
+                to: CGPoint(x: 360, y: 220)
+            )
+            guard selection.text.contains("Cove + MuPDF"),
+                  selection.text.contains("Go to page 3"),
+                  selection.text.contains("Example website"),
+                  !selection.quads.isEmpty else {
+                return navigationTestFailure("Whole-page text selection or copied text is incomplete.")
+            }
+
+            var boundsError: NSError?
+            let bounds = document.pageBounds(at: 0, error: &boundsError)
+            if let boundsError { throw boundsError }
+            let original = CGPoint(x: bounds.midX + 7, y: bounds.midY + 11)
+            for rotation in [0, 90, 180, 270] {
+                let display = CoveSearchGeometry.displayPoint(
+                    forPagePoint: original,
+                    pageBounds: bounds,
+                    rotation: rotation,
+                    scale: 2
+                )
+                let roundTrip = CoveSearchGeometry.pagePoint(
+                    fromDisplayPoint: display,
+                    pageBounds: bounds,
+                    rotation: rotation,
+                    scale: 2
+                )
+                guard hypot(roundTrip.x - original.x, roundTrip.y - original.y) < 0.001 else {
+                    return navigationTestFailure("Point conversion did not round-trip at \(rotation) degrees.")
+                }
+            }
+
+            print("CoveCore navigation passed: \(outline.count) top-level outline items, \(links.count) links, whole-page selection, and 4-way coordinate round-trips.")
+            return EXIT_SUCCESS
+        } catch {
+            return navigationTestFailure(error.localizedDescription)
+        }
+    }
+
+    private static func navigationTestFailure(_ message: String) -> Int32 {
+        FileHandle.standardError.write(Data("Core navigation test failed: \(message)\n".utf8))
+        return EXIT_FAILURE
+    }
+
+    private static func coreSelectionTest(arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
+        guard arguments.indices.contains(3), !arguments[3].isEmpty else {
+            FileHandle.standardError.write(Data("--core-selection-test requires a text query.\n".utf8))
+            return EXIT_FAILURE
+        }
+        let query = arguments[3]
+        do {
+            let document = try CoveDocument(contentsOf: URL(fileURLWithPath: input))
+            var found: CoveSearchMatch?
+            for page in 0..<Int(document.pageCount) {
+                let matches = try document.searchPage(at: page, query: query)
+                if let match = matches.first {
+                    found = match
+                    break
+                }
+            }
+            guard let match = found, let quad = match.quads.first else {
+                return navigationTestFailure("No text match was available for selection.")
+            }
+            let start = CGPoint(
+                x: (quad.upperLeft.x + quad.lowerLeft.x) / 2,
+                y: (quad.upperLeft.y + quad.lowerLeft.y) / 2
+            )
+            let end = CGPoint(
+                x: (quad.upperRight.x + quad.lowerRight.x) / 2,
+                y: (quad.upperRight.y + quad.lowerRight.y) / 2
+            )
+            let selection = try document.selectText(
+                at: match.pageIndex,
+                from: start,
+                to: end
+            )
+            let copied = selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard copied == query, !selection.quads.isEmpty else {
+                return navigationTestFailure("Copied selection was not exactly '\(query)': \(selection.text)")
+            }
+
+            for rotation in [0, 90, 180, 270] {
+                let pageBounds = CoveSearchGeometry.rotatedPageBounds(selection.pageBounds, rotation: rotation)
+                for selectionQuad in selection.quads {
+                    let points = CoveSearchGeometry.displayPoints(
+                        for: selectionQuad,
+                        pageBounds: selection.pageBounds,
+                        rotation: rotation
+                    )
+                    guard points.allSatisfy({
+                        $0.x >= -1 && $0.y >= -1 && $0.x <= pageBounds.width + 1 && $0.y <= pageBounds.height + 1
+                    }) else {
+                        return navigationTestFailure("Selection quad escaped page bounds at \(rotation) degrees.")
+                    }
+                }
+            }
+
+            if arguments.indices.contains(4) {
+                let scale: CGFloat = 2
+                let rotation = 90
+                let image = try document.renderPage(at: match.pageIndex, scale: scale, rotation: rotation)
+                let visualMatch = CoveSearchMatch(
+                    pageIndex: match.pageIndex,
+                    pageBounds: selection.pageBounds,
+                    quads: selection.quads
+                )
+                let highlighted = try drawSearchHighlights(
+                    image: image,
+                    matches: [visualMatch],
+                    scale: scale,
+                    rotation: rotation
+                )
+                let output = URL(fileURLWithPath: arguments[4])
+                try writePNG(highlighted, to: output)
+                print("CoveCore wrote text-selection regression image to \(output.path)")
+            }
+
+            print("CoveCore selection passed for '\(query)': \(selection.quads.count) quad(s), copied \(selection.text.utf8.count) UTF-8 bytes; rotation geometry passed.")
+            return EXIT_SUCCESS
+        } catch {
+            return navigationTestFailure(error.localizedDescription)
+        }
+    }
+
+    private static func drawSearchHighlights(
+        image: CGImage,
+        matches: [CoveSearchMatch],
+        scale: CGFloat,
+        rotation: Int
+    ) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw NSError(domain: "com.ankopala.cove.command-line", code: 2)
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.setFillColor(CGColor(red: 1, green: 0.35, blue: 0, alpha: 0.55))
+        context.setStrokeColor(CGColor(red: 0.8, green: 0.2, blue: 0, alpha: 1))
+        context.setLineWidth(2)
+
+        for match in matches {
+            for quad in match.quads {
+                let points = CoveSearchGeometry.displayPoints(
+                    for: quad,
+                    pageBounds: match.pageBounds,
+                    rotation: rotation,
+                    scale: scale
+                )
+                guard let first = points.first else { continue }
+                context.beginPath()
+                context.move(to: CGPoint(x: first.x, y: CGFloat(image.height) - first.y))
+                for point in points.dropFirst() {
+                    context.addLine(to: CGPoint(x: point.x, y: CGFloat(image.height) - point.y))
+                }
+                context.closePath()
+                context.drawPath(using: .fillStroke)
+            }
+        }
+        guard let highlighted = context.makeImage() else {
+            throw NSError(domain: "com.ankopala.cove.command-line", code: 3)
+        }
+        return highlighted
+    }
+
+    private static func searchSmokeTest(arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
+        guard arguments.indices.contains(3), !arguments[3].isEmpty else {
+            FileHandle.standardError.write(Data("--search-smoke-test requires a query.\n".utf8))
+            return EXIT_FAILURE
+        }
+        let limit = arguments.indices.contains(4) ? Double(arguments[4]) ?? 1500 : 1500
+        let url = URL(fileURLWithPath: input)
+
+        do {
+            let document = try CoveDocument(contentsOf: url)
+            let pageCount = Int(document.pageCount)
+            document.close()
+            let session = CoveSearchSession(documentURL: url)
+            var staleDelivered = false
+            session.search(for: "stale-query", pageProgress: { _, _, _ in
+                staleDelivered = true
+            }, completion: { _, _, _, _ in
+                staleDelivered = true
+            })
+
+            let query = arguments[3]
+            let start = Date()
+            var failed = false
+            var finished = false
+            var progressMatchCount = 0
+            var finalMatchCount = 0
+            var finalScannedPages = 0
+            let generation = session.search(for: query, pageProgress: { _, _, matches in
+                progressMatchCount += matches.count
+            }, completion: { _, scannedPages, matchCount, error in
+                finalScannedPages = scannedPages
+                finalMatchCount = matchCount
+                if let error {
+                    FileHandle.standardError.write(Data("Search failed: \(error.localizedDescription)\n".utf8))
+                    failed = true
+                }
+                finished = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    CFRunLoopStop(CFRunLoopGetMain())
+                }
+            })
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                if !finished {
+                    FileHandle.standardError.write(Data("Search smoke test timed out.\n".utf8))
+                    failed = true
+                    CFRunLoopStop(CFRunLoopGetMain())
+                }
+            }
+            CFRunLoopRun()
+            session.invalidate()
+
+            let milliseconds = Date().timeIntervalSince(start) * 1000
+            if staleDelivered {
+                FileHandle.standardError.write(Data("A stale search generation was delivered.\n".utf8))
+                return EXIT_FAILURE
+            }
+            if failed || generation == 0 || finalScannedPages != pageCount || finalMatchCount == 0 || progressMatchCount != finalMatchCount {
+                FileHandle.standardError.write(Data("Search totals or completion state were incorrect (generation \(generation), scanned \(finalScannedPages)/\(pageCount), progress \(progressMatchCount), final \(finalMatchCount)).\n".utf8))
+                return EXIT_FAILURE
+            }
+            if milliseconds > limit {
+                FileHandle.standardError.write(Data("Search exceeded the \(limit) ms budget: \(milliseconds) ms.\n".utf8))
+                return EXIT_FAILURE
+            }
+            print("CoveSearchSession scanned \(pageCount) pages in \(String(format: "%.1f", milliseconds)) ms; \(finalMatchCount) match(es); stale generation dropped.")
+            return EXIT_SUCCESS
+        } catch {
+            FileHandle.standardError.write(Data("Search setup failed: \(error.localizedDescription)\n".utf8))
+            return EXIT_FAILURE
+        }
+    }
+
+    private static func cacheSmokeTest(arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
+        do {
+            let document = try CoveDocument(contentsOf: URL(fileURLWithPath: input))
+            let image = try document.renderPage(at: 0, scale: 0.25, rotation: 0)
+            let cost = image.bytesPerRow * image.height
+            let keys = (0..<3).map {
+                CoveRenderKey(pageIndex: $0, zoom: 1, rotation: 0, contentsScale: 1)
+            }
+            let cache = CovePageCache(byteLimit: cost * 2)
+
+            cache.insert(image, for: keys[0])
+            cache.insert(image, for: keys[1])
+            guard cache.image(for: keys[0]) != nil else { return cacheTestFailure("Initial cache lookup failed.") }
+            cache.insert(image, for: keys[2])
+
+            guard cache.image(for: keys[0]) != nil,
+                  cache.image(for: keys[1]) == nil,
+                  cache.image(for: keys[2]) != nil,
+                  cache.count == 2,
+                  cache.totalCost == cost * 2 else {
+                return cacheTestFailure("LRU order or byte-budget eviction is incorrect.")
+            }
+
+            cache.insert(image, for: keys[0])
+            guard cache.count == 2, cache.totalCost == cost * 2 else {
+                return cacheTestFailure("Replacing an entry charged its bytes twice.")
+            }
+
+            let oversizedCache = CovePageCache(byteLimit: cost - 1)
+            oversizedCache.insert(image, for: keys[0])
+            guard oversizedCache.count == 0, oversizedCache.totalCost == 0 else {
+                return cacheTestFailure("An oversized image was admitted to the cache.")
+            }
+
+            cache.removeAll()
+            guard cache.count == 0, cache.totalCost == 0 else {
+                return cacheTestFailure("removeAll did not release all entries.")
+            }
+            guard CoveZoom.quantized(1.13) == 1.25,
+                  CoveZoom.quantized(0.1) == CoveZoom.minimum,
+                  CoveZoom.quantized(20) == CoveZoom.maximum else {
+                return cacheTestFailure("Zoom quantization is incorrect.")
+            }
+
+            print("CovePageCache passed LRU, replacement, byte-limit, and zoom-quantization checks (\(cost) bytes per test image).")
+            return EXIT_SUCCESS
+        } catch {
+            FileHandle.standardError.write(Data("Cache smoke test failed: \(error.localizedDescription)\n".utf8))
+            return EXIT_FAILURE
+        }
+    }
+
+    private static func cacheTestFailure(_ message: String) -> Int32 {
+        FileHandle.standardError.write(Data("Cache smoke test failed: \(message)\n".utf8))
+        return EXIT_FAILURE
     }
 
     private static func benchmark(arguments: [String]) -> Int32 {
