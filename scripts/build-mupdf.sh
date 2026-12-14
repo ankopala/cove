@@ -41,12 +41,13 @@ fi
 mkdir -p "$BUILD_DIR"
 
 for ARCH in arm64 x86_64; do
-  ARCH_DIR="$BUILD_DIR/$ARCH"
+  ARCH_DIR="$BUILD_DIR/woff2/$ARCH"
   ARCH_FLAGS="-arch $ARCH -isysroot $SDK_PATH -mmacosx-version-min=$DEPLOYMENT_TARGET"
 
   echo "==> Building MuPDF $ARCH (macOS $DEPLOYMENT_TARGET+)"
   mkdir -p "$ARCH_DIR"
 
+  FREETYPE_BUILD_CFLAGS="-DFT_CONFIG_OPTION_USE_BROTLI -I$ROOT_DIR/scripts/freetype" \
   make -C "$MUPDF_DIR" -j"$JOBS" \
     OS=Darwin \
     build=release \
@@ -83,8 +84,8 @@ mkdir -p "$UNIVERSAL_DIR"
 for LIB in libmupdf.a libmupdf-third.a; do
   rm -f "$UNIVERSAL_DIR/$LIB"
   lipo -create \
-    "$BUILD_DIR/arm64/$LIB" \
-    "$BUILD_DIR/x86_64/$LIB" \
+    "$BUILD_DIR/woff2/arm64/$LIB" \
+    "$BUILD_DIR/woff2/x86_64/$LIB" \
     -output "$UNIVERSAL_DIR/$LIB"
   lipo "$UNIVERSAL_DIR/$LIB" -verify_arch arm64
   lipo "$UNIVERSAL_DIR/$LIB" -verify_arch x86_64

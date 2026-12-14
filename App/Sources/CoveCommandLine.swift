@@ -22,6 +22,8 @@ enum CoveCommandLine {
             return searchSmokeTest(arguments: arguments)
         case "--cache-smoke-test":
             return cacheSmokeTest(arguments: arguments)
+        case "--benchmark-core":
+            return corePerformance(arguments)
         case "--benchmark":
             return benchmark(arguments: arguments)
         default:
@@ -31,7 +33,7 @@ enum CoveCommandLine {
 
     private static func path(from arguments: [String], at index: Int) -> String? {
         guard arguments.indices.contains(index) else {
-            FileHandle.standardError.write(Data("\(arguments[1]) requires a PDF path.\n".utf8))
+            FileHandle.standardError.write(Data("\(arguments[1]) requires a document path.\n".utf8))
             return nil
         }
         return arguments[index]
@@ -567,6 +569,69 @@ enum CoveCommandLine {
     private static func cacheTestFailure(_ message: String) -> Int32 {
         FileHandle.standardError.write(Data("Cache smoke test failed: \(message)\n".utf8))
         return EXIT_FAILURE
+    }
+
+    private static func corePerformance(_ arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
+        do {
+            let start = DispatchTime.now()
+            let document = try CoveDocument(contentsOf: URL(fileURLWithPath: input))
+            let opened = DispatchTime.now()
+            let count = Int(document.pageCount)
+            guard count > 0 else { return EXIT_FAILURE }
+            for page in 0..<count {
+                var error: NSError?
+                _ = document.pageSize(at: page, rotation: 0, error: &error)
+                if let error { throw error }
+            }
+            let sized = DispatchTime.now()
+            let cache = CovePageCache()
+            var first = sized
+            for page in 0..<count {
+                try autoreleasepool {
+                    let image = try document.renderPage(at: page, scale: 1, rotation: 0)
+                    if page == 0 { first = .now() }
+                    let key = CoveRenderKey(pageIndex: page, zoom: 1, rotation: 0, contentsScale: 1)
+                    cache.insert(image, for: key)
+                }
+            }
+            let end = DispatchTime.now()
+            var metrics = [
+                "pages": Double(count), "open_ms": elapsed(start, opened),
+                "sizes_ms": elapsed(opened, sized), "first_render_ms": elapsed(sized, first),
+                "open_to_bitmap_ms": elapsed(start, first), "sweep_ms": elapsed(sized, end),
+                "cache_bytes": Double(cache.totalCost), "cache_limit_bytes": Double(cache.byteLimit)
+            ]
+            if let launch = benchmarkStart, launch <= start {
+                metrics["process_to_bitmap_ms"] = elapsed(launch, first)
+            }
+            reportPerformance(metrics)
+            return EXIT_SUCCESS
+        } catch {
+            fputs("Benchmark failed: \(error.localizedDescription)\n", stderr)
+            return EXIT_FAILURE
+        }
+    }
+
+    static var benchmarkStart: DispatchTime? {
+        guard let raw = ProcessInfo.processInfo.environment["COVE_START_NS"],
+              let stamp = UInt64(raw) else { return nil }
+        return DispatchTime(uptimeNanoseconds: stamp)
+    }
+
+    static func elapsed(_ start: DispatchTime, _ end: DispatchTime) -> Double {
+        Double(end.uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+    }
+
+    static func reportPerformance(_ metrics: [String: Double]) {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { exit(EXIT_FAILURE) }
+        var values = metrics
+        values["peak_rss_bytes"] = Double(usage.ru_maxrss)
+        guard let data = try? JSONSerialization.data(withJSONObject: values, options: .sortedKeys) else {
+            exit(EXIT_FAILURE)
+        }
+        print(String(decoding: data, as: UTF8.self))
     }
 
     private static func benchmark(arguments: [String]) -> Int32 {

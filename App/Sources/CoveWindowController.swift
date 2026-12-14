@@ -1,15 +1,20 @@
 import AppKit
 import CoveCore
 
-final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearchFieldDelegate {
+final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearchFieldDelegate, NSMenuItemValidation {
     let coreDocument: CoveDocument
 
-    private let documentURL: URL
+    let documentURL: URL
+    private let history: CoveReadingHistory?
+    private var preferences = CovePreferences()
     private let scheduler: CoveRenderScheduler
     private let searchSession: CoveSearchSession
     private let pageCache = CovePageCache()
     private let scrollView = CoveScrollView(frame: .zero)
     private let dropView = CoveDropView(frame: .zero)
+    private let statusBar = CoveStatusBar(frame: .zero)
+    private lazy var statusHeight = statusBar.heightAnchor.constraint(equalToConstant: 26)
+    private var started = false
     private let searchBar = CoveSearchBar(frame: .zero)
     private let outlineView = CoveOutlineView(frame: .zero)
     private let splitView = NSSplitView(frame: .zero)
@@ -30,10 +35,15 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     private var isPinchPreviewing = false
     private var isApplyingZoom = false
     private var renderGeneration: UInt = 0
+    private var mode: CovePageLayout = .continuous
+    private var focusedPage = 0
+    private var presentation: CovePresentationView?
     private var zoom: CGFloat = 1
     private var rotation: Int = 0
+    private var isLayingOut = false
     private var lastRequest: RequestSignature?
 
+    var onNewTab: (() -> Void)?
     var onOpenFile: ((URL) -> Void)?
     var onClose: ((CoveWindowController) -> Void)?
 
@@ -51,7 +61,8 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         let viewportOffset: CGPoint
     }
 
-    init(documentURL: URL) throws {
+    init(documentURL: URL, history: CoveReadingHistory?) throws {
+        self.history = history
         self.documentURL = documentURL
         let openedDocument = try CoveDocument(contentsOf: documentURL)
         coreDocument = openedDocument
@@ -77,6 +88,11 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             backing: .buffered,
             defer: false
         )
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.tabbingIdentifier = "CoveReader"
+        window.tab.title = documentURL.lastPathComponent
+        window.tab.toolTip = documentURL.path
+        window.isRestorable = false
         window.minSize = NSSize(width: 480, height: 360)
         window.center()
         super.init(window: window)
@@ -113,6 +129,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
 
         dropView.addSubview(searchBar)
         dropView.addSubview(scrollView)
+        dropView.addSubview(statusBar)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             searchBar.leadingAnchor.constraint(equalTo: dropView.leadingAnchor),
@@ -121,7 +138,11 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             scrollView.leadingAnchor.constraint(equalTo: dropView.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: dropView.trailingAnchor),
             scrollView.topAnchor.constraint(equalTo: searchBar.bottomAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: dropView.bottomAnchor)
+            scrollView.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+            statusBar.leadingAnchor.constraint(equalTo: dropView.leadingAnchor),
+            statusBar.trailingAnchor.constraint(equalTo: dropView.trailingAnchor),
+            statusBar.bottomAnchor.constraint(equalTo: dropView.bottomAnchor),
+            statusHeight
         ])
         outlineView.onSelect = { [weak self] item in
             self?.openOutlineItem(item)
@@ -136,8 +157,15 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         splitView.frame = contentBounds
         splitView.autoresizingMask = [.width, .height]
 
+        scrollView.turnPage = { [weak self] direction in
+            guard let self, self.mode != .continuous else { return false }
+            let origin = self.focusedPage
+            self.scrollByScreen(direction)
+            return self.focusedPage != origin
+        }
         scrollView.readingView.configure(basePageSizes: sizes)
-        for pageView in scrollView.readingView.pageViews {
+        scrollView.readingView.configurePage = { [weak self] pageView in
+            pageView.nightReading = self?.preferences.nightReading ?? false
             pageView.linkProvider = { [weak self] pageIndex, point in
                 self?.link(at: pageIndex, displayPoint: point)
             }
@@ -173,9 +201,71 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         coreDocument.close()
     }
 
+    override func newWindowForTab(_ sender: Any?) {
+        onNewTab?()
+    }
+
+    func applyPreferences(_ value: CovePreferences) {
+        let previous = preferences
+        preferences = value
+        scrollView.backgroundColor = value.nightReading ? NSColor(white: 0.09, alpha: 1) : value.background.color
+        if previous.nightReading != value.nightReading {
+            for page in scrollView.readingView.pageViews { page.nightReading = value.nightReading }
+        }
+        guard previous.showStatusBar != value.showStatusBar else { return }
+        let saved = started ? readingPosition : nil
+        statusHeight.constant = value.showStatusBar ? 26 : 0
+        statusBar.isHidden = !value.showStatusBar
+        guard let saved else { return }
+        isApplyingZoom = true
+        layoutDocument(scheduleRender: false)
+        let frame = scrollView.readingView.pageFrame(at: saved.page)
+        scroll(to: saved.origin(in: frame, viewportWidth: scrollView.contentView.bounds.width))
+        isApplyingZoom = false
+        scheduleVisiblePages(force: false)
+        updateWindowTitle()
+    }
+
     func start() {
+        started = true
+        mode = preferences.layout
+        window?.makeFirstResponder(scrollView)
         window?.layoutIfNeeded()
-        fitWidth(nil)
+        guard preferences.rememberPositions,
+              let saved = history?.position(for: documentURL, pageCount: Int(coreDocument.pageCount)) else {
+            zoom = fitScale(preferences.zoom, page: 0)
+            layoutDocument()
+            return
+        }
+        isApplyingZoom = true
+        mode = saved.layout ?? .continuous
+        focusedPage = saved.page
+        rotation = saved.rotation
+        zoom = saved.zoom
+        layoutDocument(scheduleRender: false)
+        let frame = scrollView.readingView.pageFrame(at: saved.page)
+        scroll(to: saved.origin(in: frame, viewportWidth: scrollView.contentView.bounds.width))
+        isApplyingZoom = false
+        scheduleVisiblePages(force: true)
+    }
+
+    var readingPosition: CoveReadingPosition {
+        // A background tab can have an empty visibleRect even though its
+        // scroll view still knows exactly where the reader stopped.
+        let viewport = scrollView.contentView.bounds
+        let page = currentPageIndex(in: viewport)
+        let frame = scrollView.readingView.pageFrame(at: page)
+        return CoveReadingPosition(page: page, zoom: zoom, rotation: rotation,
+                                   frame: frame, viewport: viewport, layout: mode)
+    }
+
+    func saveReadingPosition() {
+        guard preferences.rememberPositions else { return }
+        do {
+            try history?.save(readingPosition, for: documentURL)
+        } catch {
+            NSLog("Cove could not save reading position: %@", error.localizedDescription)
+        }
     }
 
     private var contentsScale: CGFloat {
@@ -183,34 +273,42 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     private func updateWindowTitle() {
-        let page = currentPageIndex() + 1
         let total = Int(coreDocument.pageCount)
-        window?.title = "\(documentURL.lastPathComponent) — \(page)/\(total) — \(Int(zoom * 100))%"
+        let range = mode.pages(at: focusedPage, count: total)
+        let page = mode == .facing && range.count == 2
+            ? "\(range.lowerBound + 1)–\(range.upperBound)" : String(currentPageIndex() + 1)
+        let percent = Int((zoom * 100).rounded())
+        let name = documentURL.lastPathComponent
+        let title = preferences.showStatusBar ? name : "\(name) — \(page)/\(total) — \(percent)%"
+        if window?.title != title { window?.title = title }
+        if preferences.showStatusBar {
+            statusBar.update(layout: mode, page: page, total: total, percent: percent)
+        }
     }
 
     private func layoutDocument(scheduleRender: Bool = true) {
-        guard let window else { return }
+        guard let window, !isLayingOut else { return }
+        isLayingOut = true
         window.contentView?.layoutSubtreeIfNeeded()
         scrollView.readingView.updateLayout(
             viewport: scrollView.contentView.bounds.size,
             zoom: zoom,
             rotation: rotation,
-            contentsScale: contentsScale
+            contentsScale: contentsScale, mode: mode, page: focusedPage
         )
-        updateHighlightOverlays()
+        isLayingOut = false
         if scheduleRender, !isApplyingZoom {
             scheduleVisiblePages(force: false)
         }
     }
 
     @objc private func visibleRectChanged(_ notification: Notification) {
-        guard !isApplyingZoom else { return }
-        updateHighlightOverlays()
+        guard !isApplyingZoom, !isLayingOut else { return }
         scheduleVisiblePages(force: false)
     }
 
     private func scheduleVisiblePages(force: Bool) {
-        guard !isPinchPreviewing else { return }
+        guard !isPinchPreviewing, presentation == nil else { return }
         guard scrollView.contentView.bounds.width > 0,
               scrollView.contentView.bounds.height > 0 else {
             return
@@ -237,22 +335,11 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         let visibleSet = Set(visiblePages)
         let pageCount = Int(coreDocument.pageCount)
 
-        var retainedPages = Set<Int>()
-        for page in visiblePages {
-            let lower = max(0, page - 2)
-            let upper = min(pageCount - 1, page + 2)
-            retainedPages.formUnion(lower...upper)
-        }
-
-        // CALayer.contents also retains its CGImage. Drop images well outside
-        // the prefetch window so layer ownership cannot grow without bound.
-        for view in scrollView.readingView.pageViews {
-            let retained = retainedPages.contains(view.pageIndex)
-            view.setPlaceholderVisible(retained)
-            if !retained, view.hasImage {
-                view.setImage(nil, contentsScale: scale)
-            }
-        }
+        let retainedPages = CovePageIndex.prefetch(visiblePages, count: pageCount)
+        scrollView.readingView.mount(retainedPages, contentsScale: scale)
+        linksByPage = linksByPage.filter { retainedPages.contains($0.key) }
+        pageBoundsByPage = pageBoundsByPage.filter { retainedPages.contains($0.key) }
+        updateHighlightOverlays()
 
         let candidates = retainedPages.sorted { left, right in
             let leftVisible = visibleSet.contains(left)
@@ -355,7 +442,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         let clip = scrollView.contentView
         let documentPoint = scrollView.readingView.convert(clipPoint, from: clip)
         let pageViews = scrollView.readingView.pageViews
-        let pageIndex = pageViews.first(where: { $0.frame.contains(documentPoint) })?.pageIndex
+        let pageIndex = pageViews.first(where: { !$0.isHidden && $0.frame.contains(documentPoint) })?.pageIndex
             ?? currentPageIndex()
         let pageFrame = scrollView.readingView.pageFrame(at: pageIndex)
         let unitX = pageFrame.width > 0
@@ -400,24 +487,126 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         setZoom(1)
     }
 
+    private func fitScale(_ mode: CovePreferences.Zoom, page: Int) -> CGFloat {
+        let view = scrollView.readingView
+        var size = view.pageSize(at: page)
+        var viewport = scrollView.contentView.bounds.size
+        if self.mode == .facing {
+            let pages = self.mode.pages(at: page, count: Int(coreDocument.pageCount))
+            if pages.count == 2 {
+                let other = view.pageSize(at: page == pages.lowerBound ? page + 1 : page - 1)
+                size = CGSize(width: size.width + other.width, height: max(size.height, other.height))
+                viewport.width -= view.gutter
+            }
+        }
+        return mode.scale(page: size, viewport: viewport, margin: view.margin)
+    }
+
+    @objc func printReader(_ sender: Any?) {
+        guard NSPrintOperation.current == nil, let window, window.attachedSheet == nil else { return }
+        let view = CovePrintView(document: coreDocument, rotation: rotation)
+        let operation = NSPrintOperation(view: view)
+        operation.jobTitle = documentURL.lastPathComponent
+        // Use the reader's existing main-thread document throughout this modal operation.
+        operation.canSpawnSeparateThread = false
+        let info = operation.printInfo
+        info.scalingFactor = 1
+        info.leftMargin = 0
+        info.rightMargin = 0
+        info.topMargin = 0
+        info.bottomMargin = 0
+        info.horizontalPagination = .clip
+        info.verticalPagination = .clip
+        operation.printPanel.options.formUnion([.showsPageRange, .showsPaperSize, .showsOrientation, .showsPreview])
+        operation.printPanel.options.remove(.showsScaling)
+        operation.run()
+        if let failure = view.failure {
+            NSAlert(error: failure).beginSheetModal(for: window)
+        }
+    }
+
+    @objc func presentSlides(_ sender: Any?) {
+        guard let screen = window?.screen, presentation == nil else { return }
+        let surface = CovePresentationView(frame: screen.frame)
+        guard surface.present(on: screen) else { return }
+        presentation = surface
+        var page = currentPageIndex()
+        surface.move = { [weak self] delta in
+            guard let self else { return }
+            let next = page + delta
+            guard (0..<Int(self.coreDocument.pageCount)).contains(next) else { return }
+            page = next
+            self.renderSlide(page)
+        }
+        surface.finish = { [weak self] in
+            guard let self else { return }
+            self.presentation?.exitFullScreenMode(options: nil)
+            self.presentation = nil
+            self.lastRequest = nil
+            if page != self.currentPageIndex() { self.scrollToPage(page) }
+            else { self.scheduleVisiblePages(force: true) }
+            self.window?.makeKeyAndOrderFront(nil)
+        }
+        renderSlide(page)
+    }
+
+    private func renderSlide(_ page: Int) {
+        guard let surface = presentation else { return }
+        let size = scrollView.readingView.pageSize(at: page)
+        let fit = min(surface.bounds.width / size.width, surface.bounds.height / size.height)
+        let scale = min(64, fit * (surface.window?.backingScaleFactor ?? 1))
+        renderGeneration = scheduler.beginNewGeneration()
+        scheduler.requestPage(at: page, scale: scale, rotation: rotation, generation: renderGeneration,
+                              visiblePriority: true, distance: 0) { [weak surface] _, _, image, error in
+            if let image { surface?.show(image) }
+            else if let error {
+                NSLog("Slide render failed: %@", error.localizedDescription)
+                surface?.finish?()
+            }
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(changeLayout(_:)) {
+            menuItem.state = (menuItem.representedObject as? String) == mode.rawValue ? .on : .off
+        }
+        return true
+    }
+
+    @objc func changeLayout(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let next = CovePageLayout(rawValue: raw) else { return }
+        setLayout(next)
+    }
+
+    func setLayout(_ next: CovePageLayout) {
+        guard next != mode else { return }
+        let page = currentPageIndex()
+        clearTextSelection()
+        mode = next
+        focusedPage = page
+        zoom = fitScale(next == .continuous ? .fitWidth : .fitPage, page: page)
+        lastRequest = nil
+        layoutDocument(scheduleRender: false)
+        scrollToPage(page)
+        window?.makeFirstResponder(scrollView)
+    }
+
+    private func revealPage(_ page: Int) {
+        guard mode != .continuous else { return }
+        focusedPage = page
+        guard !scrollView.readingView.displayedPages.contains(page) else { return }
+        clearTextSelection()
+        if window?.firstResponder is CovePageLayerView { window?.makeFirstResponder(scrollView) }
+        layoutDocument(scheduleRender: false)
+    }
+
     @objc func fitWidth(_ sender: Any?) {
-        guard scrollView.readingView.pageViews.isEmpty == false else { return }
-        let size = scrollView.readingView.pageSize(at: 0)
-        let available = scrollView.contentView.bounds.width - scrollView.readingView.margin * 2
-        guard available > 0, size.width > 0 else { return }
-        setZoom(available / size.width)
-        layoutDocument()
+        setZoom(fitScale(.fitWidth, page: currentPageIndex()))
     }
 
     @objc func fitPage(_ sender: Any?) {
-        guard scrollView.readingView.pageViews.isEmpty == false else { return }
-        let size = scrollView.readingView.pageSize(at: 0)
-        let viewport = scrollView.contentView.bounds.size
-        let availableWidth = viewport.width - scrollView.readingView.margin * 2
-        let availableHeight = viewport.height - scrollView.readingView.margin * 2
-        guard availableWidth > 0, availableHeight > 0, size.width > 0, size.height > 0 else { return }
-        setZoom(min(availableWidth / size.width, availableHeight / size.height))
-        layoutDocument()
+        setZoom(fitScale(.fitPage, page: currentPageIndex()))
     }
 
     @objc func rotateLeft(_ sender: Any?) {
@@ -435,14 +624,12 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     private func currentPageIndex() -> Int {
-        let visibleRect = scrollView.readingView.visibleRect
-        return scrollView.readingView.pageViews.max { left, right in
-            let leftIntersection = left.frame.intersection(visibleRect)
-            let rightIntersection = right.frame.intersection(visibleRect)
-            let leftArea = leftIntersection.isNull ? 0 : leftIntersection.width * leftIntersection.height
-            let rightArea = rightIntersection.isNull ? 0 : rightIntersection.width * rightIntersection.height
-            return leftArea < rightArea
-        }?.pageIndex ?? 0
+        currentPageIndex(in: scrollView.readingView.visibleRect)
+    }
+
+    private func currentPageIndex(in visibleRect: CGRect) -> Int {
+        if mode != .continuous { return focusedPage }
+        return scrollView.readingView.index.current(in: visibleRect) ?? 0
     }
 
     private func scroll(to y: CGFloat) {
@@ -460,9 +647,70 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         scrollView.reflectScrolledClipView(clip)
     }
 
+    func handleKey(_ event: NSEvent, equivalent: Bool) -> Bool {
+        guard event.type == .keyDown, let window, window.attachedSheet == nil else { return false }
+        let responder = window.firstResponder
+        let reading = responder === window || responder === scrollView ||
+            responder === scrollView.readingView || responder is CovePageLayerView
+        guard let action = CoveKeyHandler.action(
+            keyCode: event.keyCode, characters: event.charactersIgnoringModifiers,
+            flags: event.modifierFlags, reading: reading && !equivalent,
+            hasTabs: (window.tabbedWindows?.count ?? 0) > 1,
+            searchVisible: !searchBar.isHidden, fullScreen: window.styleMask.contains(.fullScreen)
+        ) else { return false }
+        switch action {
+        case .screen(let delta): scrollByScreen(delta)
+        case .small(let delta): scrollBySmall(delta)
+        case .page(let delta): scrollToRelativePage(delta)
+        case .first: scrollToPage(0)
+        case .last: scrollToPage(Int(coreDocument.pageCount) - 1)
+        case .nextTab: window.selectNextTab(nil)
+        case .previousTab: window.selectPreviousTab(nil)
+        case .zoomIn: zoomIn(nil)
+        case .closeSearch: hideSearch(nil)
+        case .fullScreen:
+            if !event.isARepeat { window.toggleFullScreen(nil) }
+        }
+        return true
+    }
+
+    @objc func goToPage(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil else { return }
+        let count = Int(coreDocument.pageCount)
+        let alert = NSAlert()
+        alert.messageText = "Go to Page"
+        alert.informativeText = "Enter a page number from 1 to \(count)."
+        let field = NSTextField(string: String(currentPageIndex() + 1))
+        field.frame = NSRect(x: 0, y: 0, width: 220, height: 24)
+        field.setAccessibilityLabel("Page number")
+        alert.accessoryView = field
+        let go = alert.addButton(withTitle: "Go")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = field
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSControl.textDidChangeNotification, object: field, queue: .main
+        ) { _ in
+            go.isEnabled = CoveKeyHandler.pageIndex(field.stringValue, count: count) != nil
+        }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            NotificationCenter.default.removeObserver(observer)
+            guard let self, response == .alertFirstButtonReturn,
+                  let index = CoveKeyHandler.pageIndex(field.stringValue, count: count) else { return }
+            self.scrollToPage(index)
+            self.window?.makeFirstResponder(self.scrollView)
+        }
+        field.selectText(nil)
+    }
+
     func scrollByScreen(_ direction: Int) {
         let clip = scrollView.contentView
-        scroll(to: clip.bounds.origin.y + CGFloat(direction) * clip.bounds.height * 0.85)
+        let y = clip.bounds.minY
+        scroll(to: y + CGFloat(direction) * clip.bounds.height * 0.85)
+        if mode != .continuous && abs(clip.bounds.minY - y) < 0.5 {
+            let previous = focusedPage
+            scrollToRelativePage(direction)
+            if direction < 0 && previous != focusedPage { scroll(to: scrollView.readingView.frame.height) }
+        }
     }
 
     func scrollBySmall(_ direction: Int) {
@@ -471,13 +719,21 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     func scrollToRelativePage(_ offset: Int) {
-        scrollToPage(currentPageIndex() + offset)
+        let page = currentPageIndex()
+        let next = mode.destination(from: page, by: offset, count: Int(coreDocument.pageCount))
+        if next != page { scrollToPage(next) }
     }
 
     func scrollToPage(_ index: Int) {
         let clamped = min(Int(coreDocument.pageCount) - 1, max(0, index))
+        revealPage(clamped)
         let frame = scrollView.readingView.pageFrame(at: clamped)
-        scroll(to: frame.minY - scrollView.readingView.margin)
+        if mode == .continuous {
+            scroll(to: frame.minY - scrollView.readingView.margin)
+        } else {
+            scroll(to: CGPoint(x: frame.minX - scrollView.readingView.margin, y: 0))
+            updateHighlightOverlays()
+        }
         scheduleVisiblePages(force: false)
         updateWindowTitle()
     }
@@ -578,6 +834,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             }
             let pageIndex = destination.pageIndex
             guard pageIndex >= 0, pageIndex < coreDocument.pageCount else { return }
+            revealPage(pageIndex)
             clearTextSelection()
             guard destination.hasPosition, let bounds = pageBounds(for: pageIndex) else {
                 scrollToPage(pageIndex)
@@ -608,6 +865,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         displayEnd: CGPoint,
         finished: Bool
     ) {
+        if mode == .facing { focusedPage = pageIndex }
         guard let bounds = pageBounds(for: pageIndex) else { return }
         let start = CoveSearchGeometry.pagePoint(
             fromDisplayPoint: displayStart,
@@ -731,40 +989,37 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         textView: NSTextView,
         doCommandBy commandSelector: Selector
     ) -> Bool {
-        guard control === searchBar.searchField,
-              commandSelector == #selector(NSResponder.cancelOperation(_:)) else {
-            return false
-        }
+        guard control === searchBar.searchField, !textView.hasMarkedText(),
+              commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
         hideSearch(nil)
         return true
     }
 
     @objc func findNext(_ sender: Any?) {
-        guard !searchBar.isHidden else {
-            showSearch(sender)
-            return
-        }
-        guard !searchResults.isEmpty else {
-            if lastSearchQuery.isEmpty || searchFinished {
-                startSearch()
-            }
-            return
-        }
-        selectSearchResult(at: (selectedSearchIndex ?? -1) + 1, scrollIntoView: true)
+        moveSearchResult(by: 1)
     }
 
     @objc func findPrevious(_ sender: Any?) {
+        moveSearchResult(by: -1)
+    }
+
+    private func moveSearchResult(by delta: Int) {
         guard !searchBar.isHidden else {
-            showSearch(sender)
+            showSearch(nil)
+            return
+        }
+        let query = searchBar.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A shortcut can arrive before the delayed search for new text starts.
+        guard query == lastSearchQuery else {
+            startSearch()
             return
         }
         guard !searchResults.isEmpty else {
-            if lastSearchQuery.isEmpty || searchFinished {
-                startSearch()
-            }
+            if lastSearchQuery.isEmpty || searchFinished { startSearch() }
             return
         }
-        selectSearchResult(at: (selectedSearchIndex ?? 1) - 1, scrollIntoView: true)
+        let current = selectedSearchIndex ?? (delta > 0 ? -1 : 0)
+        selectSearchResult(at: current + delta, scrollIntoView: true)
     }
 
     @objc private func searchResultSelected(_ sender: NSPopUpButton) {
@@ -895,10 +1150,12 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         updateSearchStatus()
 
         guard scrollIntoView, let match = selectedSearchMatch else { return }
+        revealPage(match.pageIndex)
         let pageFrame = scrollView.readingView.pageFrame(at: match.pageIndex)
         let matchBounds = CoveSearchGeometry.displayBounds(for: match, rotation: rotation, scale: zoom)
         let viewportHeight = scrollView.contentView.bounds.height
-        scroll(to: pageFrame.minY + matchBounds.minY - viewportHeight * 0.35)
+        scroll(to: CGPoint(x: pageFrame.minX + matchBounds.midX - scrollView.contentView.bounds.width / 2,
+                           y: pageFrame.minY + matchBounds.minY - viewportHeight * 0.35))
         scheduleVisiblePages(force: false)
         updateHighlightOverlays()
     }
@@ -908,7 +1165,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         updateTextSelectionOverlay()
         let visibleRect = scrollView.readingView.visibleRect
         for view in scrollView.readingView.pageViews {
-            let matches = view.frame.intersects(visibleRect)
+            let matches = !view.isHidden && view.frame.intersects(visibleRect)
                 ? searchMatchesByPage[view.pageIndex] ?? []
                 : []
             scrollView.readingView.setHighlights(
@@ -922,12 +1179,28 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     // Internal hooks used by the explicit reader regression tests.
+    var mountedPagesForTesting: (count: Int, valid: Bool) {
+        let reader = scrollView.readingView
+        let visible = reader.visiblePageIndices(in: reader.visibleRect)
+        let expected = CovePageIndex.prefetch(visible, count: Int(coreDocument.pageCount))
+            .intersection(reader.displayedPages)
+        let actual = reader.subviews.compactMap { ($0 as? CovePageLayerView)?.pageIndex }
+        return (actual.count, !visible.isEmpty && actual.count == expected.count && Set(actual) == expected)
+    }
+
     var zoomForTesting: CGFloat { zoom }
     var nativeMagnificationForTesting: CGFloat { scrollView.magnification }
     var renderGenerationForTesting: UInt { renderGeneration }
+    var firstScreenReadyForTesting: Bool {
+        let reader = scrollView.readingView
+        let visible = reader.visiblePageIndices(in: reader.visibleRect)
+        let ready = Set(reader.pageViews.filter { !$0.isHidden && $0.hasImage }.map(\.pageIndex))
+        return !visible.isEmpty && ready.isSuperset(of: visible)
+    }
+
     var hasVisiblePageImageForTesting: Bool {
         scrollView.readingView.pageViews.contains {
-            $0.frame.intersects(scrollView.readingView.visibleRect) && $0.hasImage
+            !$0.isHidden && $0.frame.intersects(scrollView.readingView.visibleRect) && $0.hasImage
         }
     }
 
@@ -960,6 +1233,9 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     var searchResultCountForTesting: Int { searchResults.count }
     var selectedSearchPageForTesting: Int? { selectedSearchMatch?.pageIndex }
     var currentPageForTesting: Int { currentPageIndex() }
+    var visiblePagesForTesting: [Int] {
+        scrollView.readingView.visiblePageIndices(in: scrollView.readingView.visibleRect)
+    }
     var outlineVisibleForTesting: Bool { !outlineView.isHidden }
     var selectedTextForTesting: String { textSelection?.text ?? "" }
     var selectionQuadCountForTesting: Int { textSelection?.quads.count ?? 0 }
@@ -1046,6 +1322,9 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     func windowWillClose(_ notification: Notification) {
+        presentation?.exitFullScreenMode(options: nil)
+        presentation = nil
+        saveReadingPosition()
         searchDebounceWorkItem?.cancel()
         searchSession.invalidate()
         scheduler.invalidate()

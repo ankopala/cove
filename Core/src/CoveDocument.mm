@@ -6,12 +6,26 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <mutex>
+
+#ifdef COVE_BUNDLED_FONTS
+extern "C" BOOL CovePrepareBundledFonts(void);
+#endif
 
 NSErrorDomain const CoveDocumentErrorDomain = @"com.ankopala.cove.document";
 
-// One main document plus two render workers = 96MB of bounded MuPDF stores.
-// Page bitmaps have a separate app-level LRU budget.
+// Each document, render worker and search worker has its own MuPDF store.
+// Page bitmaps and retained display lists have separate budgets.
 static const size_t CoveMuPDFStoreLimit = 32 * 1024 * 1024;
+
+// MuPDF's HarfBuzz allocator uses a process-wide context pointer even when
+// each worker opens its own document. All contexts must share the same locks.
+static std::mutex CoveMuPDFMutexes[FZ_LOCK_MAX];
+static const fz_locks_context CoveMuPDFLocks = {
+    nullptr,
+    [](void *, int index) { CoveMuPDFMutexes[index].lock(); },
+    [](void *, int index) { CoveMuPDFMutexes[index].unlock(); }
+};
 
 // No Objective-C objects with ARC-managed lifetimes are created inside this
 // function. MuPDF's fz_try/fz_catch longjmp must never cross an ARC/Swift frame.
@@ -22,7 +36,13 @@ static BOOL CoveOpenDocument(const char *path,
                              char *errorBuffer,
                              size_t errorBufferSize)
 {
-    fz_context *context = fz_new_context(NULL, NULL, CoveMuPDFStoreLimit);
+#ifdef COVE_BUNDLED_FONTS
+    if (!CovePrepareBundledFonts()) {
+        snprintf(errorBuffer, errorBufferSize, "Missing or invalid bundled Source Han Serif font.");
+        return NO;
+    }
+#endif
+    fz_context *context = fz_new_context(NULL, &CoveMuPDFLocks, CoveMuPDFStoreLimit);
     fz_document *document = NULL;
     int pageCount = 0;
 
@@ -38,6 +58,11 @@ static BOOL CoveOpenDocument(const char *path,
     {
         fz_register_document_handlers(context);
         document = fz_open_document(context, path);
+        // Keep page indices identical across the window, render and search
+        // contexts, including after a resize or a reading-history restore.
+        if (fz_is_document_reflowable(context, document)) {
+            fz_layout_document(context, document, FZ_LAYOUT_A5_W, FZ_LAYOUT_A5_H, FZ_LAYOUT_A5_EM);
+        }
         pageCount = fz_count_pages(context, document);
     }
     fz_catch(context)
@@ -100,8 +125,16 @@ static BOOL CovePageSize(fz_context *context,
     return YES;
 }
 
+// Thread-confined, most recently used first. Each entry owns one reference.
+struct CoveListEntry {
+    NSInteger page;
+    fz_display_list *list;
+};
+static constexpr int CoveListLimit = 4;
+
 static BOOL CoveRenderPage(fz_context *context,
                            fz_document *document,
+                           CoveListEntry *entries,
                            NSInteger index,
                            CGFloat scale,
                            NSInteger rotation,
@@ -111,21 +144,54 @@ static BOOL CoveRenderPage(fz_context *context,
 {
     fz_pixmap *pixmap = NULL;
     fz_matrix transform = fz_pre_rotate(fz_scale(scale, scale), (float)rotation);
+    int slot = 0;
+    while (slot < CoveListLimit && entries[slot].list && entries[slot].page != index) {
+        ++slot;
+    }
+    const bool hit = slot < CoveListLimit && entries[slot].list;
+    fz_display_list *list = hit ? entries[slot].list : NULL;
 
     fz_var(pixmap);
+    fz_var(list);
 
     fz_try(context)
     {
-        pixmap = fz_new_pixmap_from_page_number(
-            context, document, (int)index, transform, fz_device_rgb(context), 0);
+        if (!hit) {
+            list = fz_new_display_list_from_page_number(context, document, (int)index);
+        }
+        pixmap = fz_new_pixmap_from_display_list(context, list, transform, fz_device_rgb(context), 0);
     }
     fz_catch(context)
     {
-        snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+        // A page that cannot be recorded or replayed may still draw directly.
+        fz_report_error(context);
         fz_drop_pixmap(context, pixmap);
-        return NO;
+        if (hit) {
+            for (int i = slot; i + 1 < CoveListLimit; ++i) {
+                entries[i] = entries[i + 1];
+            }
+            entries[CoveListLimit - 1] = {};
+        }
+        fz_drop_display_list(context, list);
+        fz_try(context)
+        {
+            *pixmapOut = fz_new_pixmap_from_page_number(
+                context, document, (int)index, transform, fz_device_rgb(context), 0);
+        }
+        fz_catch(context)
+        {
+            snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+            return NO;
+        }
+        return YES;
     }
 
+    if (slot == CoveListLimit) {
+        --slot;
+        fz_drop_display_list(context, entries[slot].list);
+    }
+    memmove(entries + 1, entries, slot * sizeof(*entries));
+    entries[0] = {index, list};
     *pixmapOut = pixmap;
     return YES;
 }
@@ -678,6 +744,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 @implementation CoveDocument {
     fz_context *_context;
     fz_document *_document;
+    CoveListEntry _lists[CoveListLimit];
     NSInteger _pageCount;
 }
 
@@ -801,6 +868,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     char errorMessage[2048] = {0};
     BOOL rendered = CoveRenderPage(_context,
                                    _document,
+                                   _lists,
                                    index,
                                    scale,
                                    normalizedRotation,
@@ -1078,6 +1146,12 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 {
     fz_context *context = _context;
     fz_document *document = _document;
+    for (auto &entry : _lists) {
+        if (entry.list) {
+            fz_drop_display_list(context, entry.list);
+            entry = {};
+        }
+    }
     _context = NULL;
     _document = NULL;
     _pageCount = 0;

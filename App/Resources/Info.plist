@@ -34,6 +34,9 @@
             <key>LSItemContentTypes</key>
             <array>
                 <string>com.adobe.pdf</string>
+                <string>org.idpf.epub-container</string>
+                <string>com.ankopala.cove.cbz</string>
+                <string>com.ankopala.cove.fb2</string>
                 <string>com.microsoft.xps</string>
                 <string>com.microsoft.openxps</string>
                 <string>public.jpeg</string>
@@ -43,6 +46,63 @@
                 <string>com.microsoft.bmp</string>
                 <string>org.webmproject.webp</string>
             </array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>org.idpf.epub-container</string>
+            <key>UTTypeDescription</key>
+            <string>EPUB</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.zip-archive</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array><string>epub</string></array>
+                <key>public.mime-type</key>
+                <string>application/epub+zip</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.ankopala.cove.cbz</string>
+            <key>UTTypeDescription</key>
+            <string>Comic Book Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.zip-archive</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array><string>cbz</string></array>
+                <key>public.mime-type</key>
+                <string>application/vnd.comicbook+zip</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.ankopala.cove.fb2</string>
+            <key>UTTypeDescription</key>
+            <string>FictionBook</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.xml</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array><string>fb2</string></array>
+                <key>public.mime-type</key>
+                <string>application/x-fictionbook+xml</string>
+            </dict>
         </dict>
     </array>
     <key>NSPrincipalClass</key>

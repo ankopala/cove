@@ -20,7 +20,30 @@ xcodebuild -project App/Cove.xcodeproj -scheme Cove \
 
 MuPDF is pinned to tag `1.28.7`. The build produces `arm64`, `x86_64`, and universal static libraries under `build/mupdf/`.
 
-The build currently sets `brotli=no`, so optional WOFF2 font decompression is not included. Restore `thirdparty/brotli` and remove that flag before relying on EPUBs with embedded WOFF2 fonts.
+Rebuild MuPDF after upgrading to P2f. FreeType decodes WOFF2 through the macOS
+Compression library using a private adapter in `scripts/freetype/`. MuPDF's separate
+Brotli encoder stays disabled. Standalone programs linking these archives must
+also link `-lcompression`.
+
+### Shared CJK font
+
+The Xcode target copies the original Source Han Serif collection and its
+license from MuPDF into Contents/Resources once for both architectures.
+Keep the .app intact when running CLI checks. Opening a document requires
+the bundled font. Standalone core programs still use the archive's embedded
+fonts. No MuPDF rebuild is required for this packaging change.
+
+CoveBundledFonts.m compiles the pinned MuPDF noto.c lookup table in the app
+and redirects its Source Han entries to a read-only file mapping before the
+first context is created. When updating MuPDF, check the font table layout,
+symbol names and TTC indices. Run the following test against the universal
+Release app. Add `--reference /path/to/previous/Cove.app/Contents/MacOS/Cove`
+for byte-for-byte PNG comparisons and `--arch x86_64` to exercise the Intel
+slice on a Mac with Rosetta.
+
+```sh
+python3 -B Tests/CoreTests/bundled_fonts.py build/DerivedData/Build/Products/Release/Cove.app
+```
 
 ## Run the reader
 
@@ -61,13 +84,82 @@ selects the current page. Links and page bounds are loaded only as pages become
 visible, and only one page selection is retained. HTTP(S) and mailto links open
 externally; unsupported external schemes are ignored.
 
+P2d saves the current page, page-relative scroll position, zoom and rotation on
+window close or normal quit. Records are keyed by local file path in
+`~/Library/Application Support/Cove/recent.json`. Moving a file starts a new
+record. Missing history or an out-of-range page uses the default zoom.
+
+P2e keeps the four most recently rendered MuPDF display lists per worker.
+Zoom and rotation reuse drawing commands independently of the bitmap cache.
+If recording or replay fails, Cove retries with direct page rendering.
+
+P2f adds CBZ comics, EPUB and FictionBook (.fb2) to the open panel and Finder
+document declarations alongside PDF, XPS/OXPS and images. Reflowable books use
+a fixed A5 layout with 11 pt base type. Resizing and zooming preserve pagination.
+MuPDF may warn about EPUB 3.0 even when chapters render. Advanced EPUB 3
+features and complex Chinese typography have not been validated.
+
+P3a groups documents into native macOS tabs. Select multiple files in Open or
+drop another file on a reader. Reopening a path selects its existing tab.
+Use Window → Move Tab to New Window to separate documents.
+
+Quit with ⌘Q to save the open groups, tab order and selection to
+`~/Library/Application Support/Cove/session.json`. Starting without a document
+restores that session and each file's reading position. Files explicitly closed
+before quitting stay closed. Missing or unreadable files are skipped. Opening
+a document from Finder or the command line at launch skips session restoration.
+
+Open **Cove → Settings…** (⌘,) to change the default zoom for documents
+without a saved position. Choose Fit Width, Fit Page or Actual Size (100%).
+The page surroundings change immediately across all tabs. System, White,
+Cream and Dark Gray affect the canvas around pages and leave page pixels intact.
+
+Reading positions and session restoration are independent and enabled by
+default. Disabling either stops reads and writes for that history without
+erasing existing files. Restore Defaults resets all preferences.
+
+Appearance follows macOS by default and can be set to Light or Dark. Night
+Reading is independent. It darkens the page and canvas, lightens text and
+also changes images and comics. Search and selection overlays stay unfiltered.
+Turn it off to restore the original colors. Presentations use original colors.
+
+The status bar shows layout, page or spread, total pages and zoom. Hiding it
+moves the page and zoom information to the window title. The View menu and
+Settings control Night Reading and the status bar across all tabs.
+
+Use View to switch the current tab between Continuous, Single Page and Two Pages.
+Default Layout in Settings applies when no saved layout exists. With reading
+history enabled, Cove restores the layout along with the position and zoom.
+Two Pages pairs 1–2, 3–4 and so on, centering an unpaired last page. Page keys
+advance a spread. Space and the scroll wheel turn pages at the vertical edge.
+
+Presentation shows one page at a time on a black background on the current
+screen. Use the arrow keys, Space / Shift+Space, n / p, or left / right click.
+Escape returns to the reader at the presented page.
+
+Choose **File → Print…** (⌘P) to preview, choose a page range, paper size
+and orientation, or use the system PDF menu. Each source page is centered
+and fitted to the printable area with the reader's rotation. Spreads, screen
+zoom, night colors, selection and search overlays do not affect the output.
+MuPDF rasterizes each requested page at up to 300 dpi with a 16 megapixel
+target limit and an 8192 pixel long-edge limit. A saved print PDF contains
+page images, so the original text layer and links are not preserved.
+
 | Key | Action |
 |---|---|
+| ⌘, | Open Settings |
+| ⌘Shift+N | Toggle Night Reading |
+| ⌘/ | Toggle the status bar |
+| ⌘1 / ⌘2 / ⌘3 | Continuous / single page / two pages |
+| ⌘Shift+P | Start presentation |
+| ⌘P | Print the active document |
 | Space / Shift+Space | Next / previous screen |
 | j / k or ↓ / ↑ | Scroll down / up |
 | n / p or PgDn / PgUp | Next / previous page |
 | g / G or Home / End | First / last page |
-| ⌘= / ⌘- / ⌘0 | Zoom in / out / actual size |
+| ⌘L | Go to a page by number (1 through the last page) |
+| Ctrl+⌘F / F11 | Toggle full screen when macOS passes the key to Cove |
+| ⌘= or ⌘+ / ⌘- / ⌘0 | Zoom in / out / actual size |
 | ⌘9 / ⌘8 | Fit width / fit page |
 | ⌘Shift+← / ⌘Shift+→ | Rotate left / right, preserving the current page |
 | ⌘Shift+D | Show / hide table of contents |
@@ -75,10 +167,44 @@ externally; unsupported external schemes are ignored.
 | ⌘F | Show search; type to search after a short delay |
 | Return in search | Search, or jump to the next result |
 | ⌘G / ⇧⌘G | Next / previous search result |
-| Esc in search | Close search and clear highlights |
-| ⌘O / ⌘W | Open / close window |
+| ⌘X / ⌘V in a text field | Cut / paste |
+| Esc | Close search and clear highlights, then leave full screen from the reader |
+| ⌘O / ⌘T | Choose one or more documents to open in tabs |
+| ⌘W | Close the current tab |
+| ⌘Shift+[ / ⌘Shift+] | Previous / next tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 
 ## Automated smoke tests
+
+After building MuPDF, run the print regression without a printer or desktop.
+It creates a three-page fixture, renders selected pages into an in-memory PDF
+and checks the output against the original and neighboring pages. On a desktop,
+also verify the native preview, range selection and cancellation.
+
+```sh
+./scripts/run-print-smoke.sh
+```
+
+Test shortcut routing and page input validation without a desktop session.
+For interactive checks, try typing reading shortcuts in Find, then return
+focus to the page and compare Space (one screen) with Page Down (one page).
+
+```sh
+swiftc App/Sources/CoveKeyHandler.swift Tests/CoreTests/KeyboardTests.swift -o build/keyboard-tests
+build/keyboard-tests
+swiftc App/Sources/CovePageLayout.swift Tests/CoreTests/LayoutTests.swift -o build/layout-tests
+build/layout-tests
+swiftc App/Sources/CovePageLayout.swift App/Sources/CovePageCache.swift App/Sources/CovePreferences.swift \
+  Tests/CoreTests/PreferencesTests.swift -o build/preferences-tests
+build/preferences-tests
+swiftc App/Sources/CovePageLayout.swift App/Sources/CovePageCache.swift App/Sources/CovePreferences.swift \
+  App/Sources/CoveAppearance.swift Tests/CoreTests/AppearanceTests.swift -o build/appearance-tests
+build/appearance-tests
+```
+
+The appearance test checks the color matrix and reports a skip if Core Image
+cannot render the unfiltered control. In a desktop session, use the layout
+test below and inspect highlight colors, pinch previews and status bar changes.
 
 Verify page metadata and CGImage rendering (scale 2, 90° clockwise):
 
@@ -101,6 +227,31 @@ python3 Tests/fixtures/make_fixture.py --pages 100 --output build/smoke/100-page
 "$COVE" --scheduler-smoke-test build/smoke/100-page.pdf
 "$COVE" --benchmark build/smoke/100-page.pdf
 ```
+
+For repeatable performance measurements, use a Release executable. Each
+case starts five fresh processes with the same generated A4 PDF. The OS
+file cache remains warm. Each JSON line includes raw samples, medians and
+the maximum resident set size in bytes.
+
+```sh
+python3 scripts/benchmark.py "$COVE"
+python3 scripts/benchmark.py "$COVE" --vector
+python3 scripts/benchmark.py "$COVE" --desktop
+```
+
+Core mode measures 100 and 500 pages. It opens one document, reads every page
+size and renders all pages sequentially at 1× through the 96 MiB bitmap cache.
+`process_to_bitmap_ms` starts just before process creation, `open_to_bitmap_ms`
+at document open and `first_render_ms` after reading page sizes. All three
+end when the first bitmap returns. The vector case adds 1,000 rectangles per
+page. Pass `--runs N` to change the sample count.
+
+Desktop mode requires an interactive macOS session. It opens a 100-page PDF
+with default reader settings and history disabled. It reports time to
+`applicationDidFinishLaunching` and time from document open to the first
+window display flush with all visible bitmaps ready (5 ms polling interval).
+The flush cannot measure physical display latency. Desktop RSS covers startup
+only. Use the scroll stress test below to measure sustained reader memory.
 
 Scan a 500-page document, verify result totals, and check that an older search
 generation never delivers a callback. The last argument is the time budget in ms:
@@ -132,6 +283,21 @@ interleaved zoom/render passes. The test closes the App automatically on success
 "$COVE" --reader-stress-test build/smoke/100-page.pdf
 ```
 
+Compare indexed visibility against a full scan of 1,000 mixed-size pages.
+The timings cover geometry queries only. The second test uses AppKit page
+views without opening a window and requires the universal MuPDF build.
+
+```sh
+swiftc -O App/Sources/CovePageLayout.swift Tests/CoreTests/PageIndexTests.swift -o build/page-index-tests
+build/page-index-tests
+bash scripts/run-page-view-smoke.sh
+```
+
+Continuous layout keeps frames for all pages and mounts views for visible
+pages and up to two neighbors on each side. Single and facing layouts mount
+only pages in the active spread. The desktop scroll test checks the mounted
+views at every step and reports the peak count.
+
 Scroll across a 1000-page document with interleaved zoom passes, then check peak
 memory from the surrounding `time -l` command:
 
@@ -160,6 +326,39 @@ external test URL.
 
 `Tests/fixtures/make_fixture.py` regenerates the small PDF fixture. Do not add large test documents to Git.
 
+Test reading history without a window, then check close/reopen in a logged-in
+macOS desktop session using the 100-page fixture generated above. These tests
+use temporary history files. The tabs test also needs the navigation fixture.
+
+```sh
+swiftc App/Sources/CovePageLayout.swift App/Sources/CovePageCache.swift App/Sources/CoveReadingHistory.swift \
+  Tests/CoreTests/ReadingHistoryTests.swift -o build/smoke/history-tests
+build/smoke/history-tests
+"$COVE" --reader-position-test build/smoke/100-page.pdf
+"$COVE" --reader-layout-test build/smoke/100-page.pdf
+"$COVE" --reader-tabs-test build/smoke/100-page.pdf build/smoke/p2c-navigation.pdf
+```
+
+Exercise repeated zoom/rotation, a sequential scan and re-rendering after
+eviction. Use the generated fixtures with integral page sizes for this test.
+
+```sh
+python3 Tests/fixtures/make_fixture.py --pages 100 --vector --output build/smoke/vector.pdf
+xcrun clang++ -std=c++17 -fobjc-arc -O2 -ICore/include -Ithird_party/mupdf/include \
+  Tests/CoreTests/DisplayListTests.mm Core/src/CoveDocument.mm \
+  build/mupdf/universal/libmupdf.a build/mupdf/universal/libmupdf-third.a \
+  -lcompression -framework Foundation -framework CoreGraphics -o build/smoke/display-list-tests
+build/smoke/display-list-tests build/smoke/vector.pdf
+```
+
+Check natural CBZ ordering, multipage EPUB and FB2 layout, concurrent rendering,
+Chinese search and rotated highlights using temporary fixtures. Optionally add
+`--font path/to/font.woff2` with a distinctive Latin typeface to compare renders.
+
+```sh
+python3 Tests/CoreTests/format_smoke.py "$COVE"
+```
+
 ## Current limits
 
-P2c does not yet include the display-list cache, reading-position persistence, or additional document formats; those remain in P2/P4. Text selection is limited to one page at a time, and search/selection operate on MuPDF-extractable text, so scanned pages without a text layer require OCR. Interactive checks for smooth scrolling, visual placeholder behavior, zoom clarity, Finder integration, drag-selection feel, and memory use with complex real-world documents still require running the AppKit UI manually.
+The display-list limit counts pages, so memory use varies with page complexity. Additional document formats remain planned. Text selection is limited to one page at a time, and search/selection operate on MuPDF-extractable text, so scanned pages without a text layer require OCR. Interactive checks for smooth scrolling, visual placeholder behavior, zoom clarity, Finder integration, drag-selection feel, and memory use with complex real-world documents still require running the AppKit UI manually.

@@ -4,26 +4,73 @@ import UniformTypeIdentifiers
 
 final class CoveAppDelegate: NSObject, NSApplicationDelegate {
     private var windowControllers: [CoveWindowController] = []
+    private var history: CoveReadingHistory? = .user
+    private let nightItem = NSMenuItem(title: "Night Reading", action: #selector(toggleNight(_:)), keyEquivalent: "n")
+    private let statusItem = NSMenuItem(title: "Show Status Bar", action: #selector(toggleStatus(_:)), keyEquivalent: "/")
+    private var settingsWindow: CoveSettingsWindow?
+    private var preferences = CovePreferences()
     private var welcomeWindow: CoveWindow?
     private var readerStressTestTimer: Timer?
     private var readerSearchTestTimer: Timer?
     private var readerPinchTestTimer: Timer?
     private var readerNavigationTestTimer: Timer?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        installMainMenu()
+    private let isReaderTest = CommandLine.arguments.contains { $0.hasPrefix("--reader-") }
 
+    private var usesTemporaryHistory: Bool {
+        CommandLine.arguments.contains("--reader-position-test") ||
+            CommandLine.arguments.contains("--reader-tabs-test")
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = false
+        installMainMenu()
+        if isReaderTest {
+            history = nil
+        } else {
+            preferences = .load(from: .standard)
+        }
+        applyPreferences(preferences)
+        if usesTemporaryHistory {
+            history = CoveReadingHistory(file: FileManager.default.temporaryDirectory
+                .appending(path: UUID().uuidString).appending(path: "recent.json"))
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--reader-benchmark") {
+            benchmarkWindow()
+            return
+        }
         let paths = CommandLine.arguments.dropFirst().filter { argument in
             !argument.hasPrefix("-") && FileManager.default.fileExists(atPath: argument)
         }
         for path in paths {
             open(url: URL(fileURLWithPath: path))
         }
-        if paths.isEmpty {
+        if paths.isEmpty && windowControllers.isEmpty {
+            restoreSession()
+        }
+        if windowControllers.isEmpty {
             showWelcomeWindow()
         }
         NSApp.activate(ignoringOtherApps: true)
-        if CommandLine.arguments.contains("--reader-stress-test") {
+        if CommandLine.arguments.contains("--reader-layout-test") {
+            let passed = runLayoutTest()
+            print(passed ? "Layout test passed." : "Layout test failed.")
+            exit(passed ? EXIT_SUCCESS : EXIT_FAILURE)
+        } else if CommandLine.arguments.contains("--reader-tabs-test") {
+            let passed = runTabsTest()
+            print(passed ? "Reader tabs test passed." : "Reader tabs test failed.")
+            exit(passed ? EXIT_SUCCESS : EXIT_FAILURE)
+        } else if CommandLine.arguments.contains("--reader-position-test") {
+            guard let path = paths.first, runPositionTest(URL(fileURLWithPath: path)) else {
+                FileHandle.standardError.write(Data("Reading position regression failed.\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            print("Reading position test passed.")
+            exit(EXIT_SUCCESS)
+        } else if CommandLine.arguments.contains("--reader-stress-test") {
             startReaderStressTest(scrolling: false)
         } else if CommandLine.arguments.contains("--reader-scroll-stress-test") {
             startReaderStressTest(scrolling: true)
@@ -34,6 +81,121 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         } else if CommandLine.arguments.contains("--reader-navigation-stress-test") {
             startReaderNavigationStressTest()
         }
+    }
+
+    private func benchmarkWindow() {
+        let launched = DispatchTime.now()
+        guard CommandLine.arguments.count == 3,
+              let start = CoveCommandLine.benchmarkStart, start <= launched else {
+            fputs("Use scripts/benchmark.py --desktop to measure launch.\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+        let opening = DispatchTime.now()
+        guard let window = openReader(url: URL(fileURLWithPath: CommandLine.arguments[2]), beside: nil),
+              let reader = windowControllers.first else { exit(EXIT_FAILURE) }
+        NSApp.activate(ignoringOtherApps: true)
+        Timer.scheduledTimer(withTimeInterval: 0.005, repeats: true) { timer in
+            if CoveCommandLine.elapsed(opening, .now()) > 30_000 {
+                fputs("First screen timed out.\n", stderr)
+                exit(EXIT_FAILURE)
+            }
+            guard window.isVisible, reader.firstScreenReadyForTesting else { return }
+            timer.invalidate()
+            window.displayIfNeeded()
+            CATransaction.flush()
+            let ready = DispatchTime.now()
+            CoveCommandLine.reportPerformance([
+                "launch_callback_ms": CoveCommandLine.elapsed(start, launched),
+                "open_to_screen_ms": CoveCommandLine.elapsed(opening, ready),
+                "launch_to_screen_ms": CoveCommandLine.elapsed(start, ready)
+            ])
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func runLayoutTest() -> Bool {
+        guard let reader = windowControllers.first, reader.coreDocument.pageCount >= 10 else { return false }
+        reader.setLayout(.single)
+        reader.scrollToPage(3)
+        guard reader.visiblePagesForTesting == [3] else { return false }
+        reader.setLayout(.facing)
+        guard reader.visiblePagesForTesting == [2, 3], reader.currentPageForTesting == 3 else { return false }
+        reader.scrollToRelativePage(1)
+        guard reader.visiblePagesForTesting == [4, 5] else { return false }
+        reader.scrollToPage(9)
+        guard reader.visiblePagesForTesting == [8, 9], reader.readingPosition.page == 9 else { return false }
+        let generation = reader.renderGenerationForTesting
+        toggleNight(nil)
+        guard reader.renderGenerationForTesting == generation, reader.currentPageForTesting == 9 else { return false }
+        toggleStatus(nil)
+        guard reader.window?.title.contains("9–10/") == true, reader.currentPageForTesting == 9 else { return false }
+        toggleStatus(nil)
+        toggleNight(nil)
+        guard reader.window?.title == reader.documentURL.lastPathComponent else { return false }
+        reader.setLayout(.continuous)
+        return reader.visiblePagesForTesting.contains(9)
+    }
+
+    private func runTabsTest() -> Bool {
+        guard let history, windowControllers.count == 2 else { return false }
+        defer { try? FileManager.default.removeItem(at: history.file.deletingLastPathComponent()) }
+        let first = windowControllers[0]
+        let second = windowControllers[1]
+        guard let window = first.window, let next = second.window,
+              window.tabbedWindows == [window, next],
+              window.tabGroup?.selectedWindow === next,
+              first.coreDocument.pageCount > 6 else { return false }
+        guard open(url: first.documentURL), windowControllers.count == 2,
+              window.tabGroup?.selectedWindow === window else { return false }
+        first.scrollToPage(5)
+        first.scrollBySmall(1)
+        let expected = first.readingPosition
+        window.selectNextTab(nil)
+        guard window.tabGroup?.selectedWindow === next else { return false }
+        next.selectPreviousTab(nil)
+        guard window.tabGroup?.selectedWindow === window else { return false }
+        let group = CoveTabGroup(paths: [first.documentURL.path, second.documentURL.path],
+                                 selected: first.documentURL.path)
+        saveSession()
+        guard history.restoredGroups() == [group] else { return false }
+        second.close()
+        guard sessionGroups().first?.paths == [first.documentURL.path] else { return false }
+        first.close()
+        guard windowControllers.isEmpty else { return false }
+        restoreSession()
+        guard sessionGroups() == [group], let actual = windowControllers.first?.readingPosition else {
+            return false
+        }
+        return actual.page == expected.page && abs(actual.topY - expected.topY) < 0.002
+    }
+
+    private func runPositionTest(_ url: URL) -> Bool {
+        guard let history, let reader = windowControllers.first,
+              reader.coreDocument.pageCount >= 10 else { return false }
+        defer { try? FileManager.default.removeItem(at: history.file.deletingLastPathComponent()) }
+        reader.rotateRight(nil)
+        reader.zoomIn(nil)
+        reader.scrollToPage(6)
+        reader.scrollBySmall(1)
+        let expected = reader.readingPosition
+        reader.close()
+        guard windowControllers.isEmpty, expected.page == 6, expected.topY > 0,
+              open(url: url), let reopened = windowControllers.first else { return false }
+        let actual = reopened.readingPosition
+        guard actual.page == expected.page, actual.rotation == 90, actual.zoom == expected.zoom,
+              abs(actual.topY - expected.topY) < 0.001,
+              abs(actual.centerX - expected.centerX) < 0.001 else { return false }
+
+        reopened.scrollToPage(4)
+        reopened.scrollBySmall(-1)
+        let overlap = reopened.readingPosition
+        saveSession()
+        guard overlap.topY < 0, history.position(for: url, pageCount: 10) == overlap,
+              history.position(for: url, pageCount: 2) == nil else { return false }
+        reopened.close()
+        guard open(url: url), let finalReader = windowControllers.first else { return false }
+        let restored = finalReader.readingPosition
+        return restored.page == overlap.page && abs(restored.topY - overlap.topY) < 0.001
     }
 
     private func startReaderNavigationStressTest() {
@@ -237,6 +399,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
 
         let origin = window.frame.origin
         var iteration = 0
+        var peakPages = 0
         let iterationLimit = scrolling ? 140 : 120
         readerStressTestTimer = Timer.scheduledTimer(withTimeInterval: scrolling ? 0.1 : 0.05, repeats: true) {
             [weak self, weak controller, weak window] timer in
@@ -244,11 +407,20 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
                 timer.invalidate()
                 exit(EXIT_FAILURE)
             }
+            if scrolling {
+                let pages = controller.mountedPagesForTesting
+                guard pages.valid else {
+                    FileHandle.standardError.write(Data("Unexpected page views at step \(iteration).\n".utf8))
+                    exit(EXIT_FAILURE)
+                }
+                peakPages = max(peakPages, pages.count)
+            }
             iteration += 1
             if iteration > iterationLimit {
                 timer.invalidate()
                 self.readerStressTestTimer = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    if scrolling { print("Peak mounted pages: \(peakPages)") }
                     let mode = scrolling ? "scrolling" : "window resizes"
                     print("Reader stress test passed: \(iterationLimit) \(mode) with rendering.")
                     NSApp.terminate(nil)
@@ -275,8 +447,64 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func sessionGroups() -> [CoveTabGroup] {
+        var seen = Set<ObjectIdentifier>()
+        var groups: [CoveTabGroup] = []
+        let windows = windowControllers.compactMap { $0.window }
+        // orderedWindows can omit hidden tabs and minimized windows.
+        for window in NSApp.orderedWindows + windows {
+            guard window.windowController is CoveWindowController,
+                  !seen.contains(ObjectIdentifier(window)) else { continue }
+            let tabs = window.tabbedWindows ?? [window]
+            let paths = tabs.compactMap { tab -> String? in
+                guard let reader = tab.windowController as? CoveWindowController,
+                      seen.insert(ObjectIdentifier(tab)).inserted else { return nil }
+                return reader.documentURL.path
+            }
+            guard let first = paths.first else { continue }
+            let selected = (window.tabGroup?.selectedWindow ?? window).windowController as? CoveWindowController
+            groups.append(CoveTabGroup(paths: paths, selected: selected?.documentURL.path ?? first))
+        }
+        return groups.reversed()
+    }
+
+    private func restoreSession() {
+        guard preferences.restoreSession else { return }
+        for group in history?.restoredGroups() ?? [] {
+            var anchor: NSWindow?
+            var selected: NSWindow?
+            for path in group.paths {
+                let url = URL(fileURLWithPath: path)
+                guard let window = openReader(url: url, beside: anchor, restoring: true) else { continue }
+                anchor = window
+                if path == group.selected { selected = window }
+            }
+            (selected ?? anchor)?.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        saveSession()
+    }
+
+    private func saveSession() {
+        do {
+            if preferences.restoreSession {
+                try history?.saveSession(sessionGroups())
+            }
+        } catch {
+            NSLog("Cove could not save session: %@", error.localizedDescription)
+        }
+        do {
+            guard preferences.rememberPositions else { return }
+            try history?.savePositions(windowControllers.map { ($0.documentURL, $0.readingPosition) })
+        } catch {
+            NSLog("Cove could not save reading positions: %@", error.localizedDescription)
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        !usesTemporaryHistory
     }
 
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
@@ -284,32 +512,57 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var activeReader: CoveWindowController? {
-        (NSApp.keyWindow?.windowController as? CoveWindowController) ?? windowControllers.last
+        (NSApp.keyWindow?.windowController as? CoveWindowController)
+            ?? (NSApp.mainWindow?.windowController as? CoveWindowController)
+            ?? windowControllers.last
     }
 
     @discardableResult
     private func open(url: URL) -> Bool {
+        openReader(url: url, beside: activeReader?.window) != nil
+    }
+
+    @discardableResult
+    private func openReader(url: URL, beside anchor: NSWindow?, restoring: Bool = false) -> NSWindow? {
+        let url = url.standardizedFileURL
+        if let existing = windowControllers.first(where: { $0.documentURL.path == url.path })?.window {
+            existing.makeKeyAndOrderFront(nil)
+            return existing
+        }
         do {
-            let controller = try CoveWindowController(documentURL: url)
-            controller.onOpenFile = { [weak self] url in
-                self?.open(url: url)
+            let controller = try CoveWindowController(documentURL: url, history: history)
+            controller.applyPreferences(preferences)
+            guard let window = controller.window else { return nil }
+            controller.onNewTab = { [weak self] in self?.openPanel(nil) }
+            controller.onOpenFile = { [weak self, weak window] url in
+                self?.openReader(url: url, beside: window)
             }
             controller.onClose = { [weak self] closed in
                 self?.windowControllers.removeAll { $0 === closed }
             }
             windowControllers.append(controller)
+            anchor?.addTabbedWindow(window, ordered: .above)
+            controller.showWindow(nil)
+            window.makeKeyAndOrderFront(nil)
             welcomeWindow?.close()
             welcomeWindow = nil
-            controller.showWindow(nil)
             controller.start()
-            return true
+            return window
         } catch {
+            if CommandLine.arguments.contains("--reader-benchmark") {
+                fputs("Benchmark open failed: \(error.localizedDescription)\n", stderr)
+                return nil
+            }
+            if restoring {
+                NSLog("Cove skipped an unavailable tab: %@", error.localizedDescription)
+                return nil
+            }
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Cove could not open \(url.lastPathComponent)"
             alert.informativeText = error.localizedDescription
             alert.runModal()
-            return false
+            return nil
         }
     }
 
@@ -332,7 +585,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         dropView.openFile = { [weak self] url in
             self?.open(url: url)
         }
-        let label = NSTextField(labelWithString: "Cove\nDrop a PDF here, or press ⌘O")
+        let label = NSTextField(labelWithString: "Cove\nDrop a document here, or press ⌘O")
         label.alignment = .center
         label.font = .systemFont(ofSize: 22, weight: .medium)
         label.frame = NSRect(x: 40, y: 130, width: 480, height: 90)
@@ -353,15 +606,50 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openPanel(_ sender: Any?) {
         let panel = NSOpenPanel()
         panel.title = "Open Document"
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         let extensions = [
-            "pdf", "xps", "oxps",
+            "pdf", "xps", "oxps", "cbz", "epub", "fb2",
             "jpg", "jpeg", "png", "tiff", "tif", "gif", "bmp", "webp"
         ]
         panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        open(url: url)
+        var anchor = activeReader?.window
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if let window = openReader(url: url, beside: anchor) { anchor = window }
+        }
+    }
+
+    private func applyPreferences(_ value: CovePreferences) {
+        if preferences != value && !isReaderTest { value.save(to: .standard) }
+        preferences = value
+        NSApp.appearance = value.appearance.native
+        nightItem.state = value.nightReading ? .on : .off
+        statusItem.state = value.showStatusBar ? .on : .off
+        settingsWindow?.display(value)
+        for reader in windowControllers { reader.applyPreferences(value) }
+    }
+
+    @objc private func toggleNight(_ sender: Any?) {
+        var next = preferences
+        next.nightReading.toggle()
+        applyPreferences(next)
+    }
+
+    @objc private func toggleStatus(_ sender: Any?) {
+        var next = preferences
+        next.showStatusBar.toggle()
+        applyPreferences(next)
+    }
+
+    @objc private func showSettings(_ sender: Any?) {
+        if settingsWindow == nil {
+            settingsWindow = CoveSettingsWindow(preferences: preferences) { [weak self] value in
+                self?.applyPreferences(value)
+            }
+        }
+        settingsWindow?.showWindow(nil)
+        settingsWindow?.window?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func zoomIn(_ sender: Any?) { activeReader?.zoomIn(sender) }
@@ -384,6 +672,8 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu(title: "Cove")
         appMenu.addItem(withTitle: "About Cove", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
+        addViewItem(to: appMenu, title: "Settings…", action: #selector(showSettings(_:)), key: ",")
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Cove", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
@@ -392,14 +682,20 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "File")
         let openItem = fileMenu.addItem(withTitle: "Open…", action: #selector(openPanel(_:)), keyEquivalent: "o")
         openItem.target = self
-        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        addViewItem(to: fileMenu, title: "New Tab…", action: #selector(openPanel(_:)), key: "t")
+        fileMenu.addItem(withTitle: "Close Tab", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "Print…", action: #selector(CoveWindowController.printReader(_:)),
+                         keyEquivalent: "p")
         fileItem.submenu = fileMenu
 
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         let copyItem = editMenu.addItem(withTitle: "Copy", action: #selector(CovePageLayerView.copy(_:)), keyEquivalent: "c")
         copyItem.target = nil
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         let selectAllItem = editMenu.addItem(withTitle: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a")
         selectAllItem.target = nil
         editMenu.addItem(.separator())
@@ -421,8 +717,39 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(.separator())
         addViewItem(to: viewMenu, title: "Rotate Left", action: #selector(rotateLeft(_:)), key: "\u{f702}", modifiers: [.command, .shift])
         addViewItem(to: viewMenu, title: "Rotate Right", action: #selector(rotateRight(_:)), key: "\u{f703}", modifiers: [.command, .shift])
+        viewMenu.addItem(.separator())
+        for (index, mode) in CovePageLayout.allCases.enumerated() {
+            let item = viewMenu.addItem(withTitle: mode.title, action: #selector(CoveWindowController.changeLayout(_:)),
+                                        keyEquivalent: String(index + 1))
+            item.representedObject = mode.rawValue
+        }
+        viewMenu.addItem(.separator())
+        nightItem.target = self
+        nightItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(nightItem)
+        statusItem.target = self
+        statusItem.keyEquivalentModifierMask = [.command]
+        viewMenu.addItem(statusItem)
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Presentation", action: #selector(CoveWindowController.presentSlides(_:)),
+                         keyEquivalent: "p").keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(withTitle: "Go to Page…", action: #selector(CoveWindowController.goToPage(_:)),
+                         keyEquivalent: "l")
+        viewMenu.addItem(withTitle: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
+                         keyEquivalent: "f").keyEquivalentModifierMask = [.command, .control]
         viewItem.submenu = viewMenu
 
+        let windowItem = NSMenuItem()
+        mainMenu.addItem(windowItem)
+        let windowMenu = NSMenu(title: "Window")
+        windowItem.submenu = windowMenu
+        windowMenu.addItem(withTitle: "Show Previous Tab", action: #selector(NSWindow.selectPreviousTab(_:)),
+                           keyEquivalent: "[").keyEquivalentModifierMask = [.command, .shift]
+        windowMenu.addItem(withTitle: "Show Next Tab", action: #selector(NSWindow.selectNextTab(_:)),
+                           keyEquivalent: "]").keyEquivalentModifierMask = [.command, .shift]
+        windowMenu.addItem(withTitle: "Move Tab to New Window", action: #selector(NSWindow.moveTabToNewWindow(_:)),
+                           keyEquivalent: "")
+        NSApp.windowsMenu = windowMenu
         NSApp.mainMenu = mainMenu
     }
 

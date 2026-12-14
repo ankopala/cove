@@ -33,7 +33,29 @@ final class CovePageLayerView: NSView {
     override func selectAll(_ sender: Any?) {
         selectAllHandler?()
     }
-    var hasImage: Bool { layer?.contents != nil }
+    // Keep highlights and selection outside the filtered bitmap layer.
+    private var bitmap: CALayer?
+    var hasImage: Bool { bitmap?.contents != nil }
+    var nightReading = false {
+        didSet {
+            guard nightReading != oldValue, let bitmap else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            applyPageColors(to: bitmap)
+            CATransaction.commit()
+        }
+    }
+
+    private func applyPageColors(to bitmap: CALayer) {
+        bitmap.filters = nightReading ? CoveNightMode.filter().map { [$0] } : nil
+        layer?.backgroundColor = nightReading ? NSColor.black.cgColor : NSColor.white.cgColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.borderColor = NSColor.separatorColor.cgColor
+        pageNumberLayer?.foregroundColor = NSColor.secondaryLabelColor.cgColor
+    }
 
     init(pageIndex: Int) {
         self.pageIndex = pageIndex
@@ -46,9 +68,6 @@ final class CovePageLayerView: NSView {
         layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.18).cgColor
         layer?.borderColor = NSColor.separatorColor.cgColor
         layer?.borderWidth = 0.5
-        // Keep the previous bitmap visible and fitted while a sharper render
-        // is in flight. Correct-resolution images are unaffected.
-        layer?.contentsGravity = .resize
     }
 
     @available(*, unavailable)
@@ -60,6 +79,7 @@ final class CovePageLayerView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        bitmap?.frame = bounds
         pageNumberLayer?.frame = CGRect(x: 0, y: bounds.midY - 8, width: bounds.width, height: 16)
         CATransaction.commit()
         rebuildHighlightLayers()
@@ -132,6 +152,7 @@ final class CovePageLayerView: NSView {
     }
 
     func setTextSelection(_ selection: CoveTextSelection?, zoom: CGFloat, rotation: Int) {
+        guard textSelection !== selection || selectionZoom != zoom || selectionRotation != rotation else { return }
         textSelection = selection
         selectionZoom = zoom
         selectionRotation = rotation
@@ -178,6 +199,9 @@ final class CovePageLayerView: NSView {
         zoom: CGFloat,
         rotation: Int
     ) {
+        let selected = selected?.pageIndex == pageIndex ? selected : nil
+        if highlightZoom == zoom, highlightRotation == rotation, selectedMatch === selected,
+           highlightMatches.elementsEqual(matches, by: { $0 === $1 }) { return }
         highlightMatches = matches
         selectedMatch = selected
         highlightZoom = zoom
@@ -226,11 +250,23 @@ final class CovePageLayerView: NSView {
     func setImage(_ image: CGImage?, contentsScale: CGFloat) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer?.contents = image
         layer?.contentsScale = contentsScale
-        layer?.backgroundColor = image == nil
-            ? NSColor.systemGray.withAlphaComponent(0.18).cgColor
-            : NSColor.white.cgColor
+        if let image {
+            if bitmap == nil {
+                let page = CALayer()
+                page.contentsGravity = .resize
+                page.frame = bounds
+                applyPageColors(to: page)
+                layer?.insertSublayer(page, at: 0)
+                bitmap = page
+            }
+            bitmap?.contentsScale = contentsScale
+            bitmap?.contents = image
+        } else {
+            bitmap?.removeFromSuperlayer()
+            bitmap = nil
+            layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.18).cgColor
+        }
         pageNumberLayer?.isHidden = image != nil
         if image != nil {
             pageNumberLayer?.removeFromSuperlayer()
@@ -240,7 +276,7 @@ final class CovePageLayerView: NSView {
     }
 
     func setPlaceholderVisible(_ visible: Bool) {
-        guard visible, layer?.contents == nil else {
+        guard visible, !hasImage else {
             pageNumberLayer?.removeFromSuperlayer()
             pageNumberLayer = nil
             return
@@ -262,6 +298,7 @@ final class CovePageLayerView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer?.contentsScale = contentsScale
+        bitmap?.contentsScale = contentsScale
         pageNumberLayer?.contentsScale = contentsScale
         selectionLayers.forEach { $0.contentsScale = contentsScale }
         CATransaction.commit()
@@ -269,9 +306,11 @@ final class CovePageLayerView: NSView {
 }
 
 final class CoveDocumentView: NSView {
-    private(set) var pageViews: [CovePageLayerView] = []
+    private var mounted: [Int: CovePageLayerView] = [:]
+    var pageViews: Dictionary<Int, CovePageLayerView>.Values { mounted.values }
+    var configurePage: ((CovePageLayerView) -> Void)?
+    private(set) var index = CovePageIndex()
     private var basePageSizes: [CGSize] = []
-    private var zoom: CGFloat = 1
     private var rotation: Int = 0
 
     let margin: CGFloat = 16
@@ -280,13 +319,25 @@ final class CoveDocumentView: NSView {
     override var isFlipped: Bool { true }
 
     func configure(basePageSizes: [CGSize]) {
-        pageViews.forEach { $0.removeFromSuperview() }
-        pageViews = basePageSizes.indices.map { index in
-            let view = CovePageLayerView(pageIndex: index)
-            addSubview(view)
-            return view
-        }
         self.basePageSizes = basePageSizes
+    }
+
+    // Only the current rendering neighborhood needs layers and tracking areas.
+    func mount(_ retained: Set<Int>, contentsScale: CGFloat) {
+        for (page, view) in mounted where !retained.contains(page) || !index.pages.contains(page) {
+            if window?.firstResponder === view { window?.makeFirstResponder(enclosingScrollView) }
+            view.removeFromSuperview()
+            mounted.removeValue(forKey: page)
+        }
+        for page in retained where index.pages.contains(page) && mounted[page] == nil {
+            let view = CovePageLayerView(pageIndex: page)
+            view.frame = index.frame(at: page)
+            view.setContentsScale(contentsScale)
+            view.setPlaceholderVisible(true)
+            configurePage?(view)
+            mounted[page] = view
+            addSubview(view)
+        }
     }
 
     func pageSize(at index: Int) -> CGSize {
@@ -294,43 +345,38 @@ final class CoveDocumentView: NSView {
         return rotation % 180 == 0 ? base : CGSize(width: base.height, height: base.width)
     }
 
-    func updateLayout(viewport: CGSize, zoom: CGFloat, rotation: Int, contentsScale: CGFloat) {
-        self.zoom = zoom
+    var displayedPages: Range<Int> { index.pages }
+
+    func updateLayout(viewport: CGSize, zoom: CGFloat, rotation: Int, contentsScale: CGFloat,
+                      mode: CovePageLayout, page: Int) {
         self.rotation = rotation
-        let sizes = basePageSizes.indices.map { index in
+        let pages = mode.pages(at: page, count: basePageSizes.count)
+        let sizes = pages.map { index in
             let size = pageSize(at: index)
             return CGSize(width: size.width * zoom, height: size.height * zoom)
         }
-        let contentWidth = (sizes.map(\.width).max() ?? 0) + margin * 2
-        let contentHeight = sizes.reduce(margin) { $0 + $1.height + gutter } + margin - gutter
-        frame = NSRect(
-            x: 0,
-            y: 0,
-            width: max(contentWidth, viewport.width),
-            height: max(contentHeight, viewport.height)
-        )
-
-        var y = margin
-        for (index, view) in pageViews.enumerated() {
-            let size = sizes[index]
-            view.frame = NSRect(x: (frame.width - size.width) / 2, y: y, width: size.width, height: size.height)
-            view.setContentsScale(contentsScale)
-            y += size.height + gutter
+        let placement = mode.place(sizes, viewport: viewport, margin: margin, gap: gutter)
+        index = CovePageIndex(pages: pages, frames: placement.frames)
+        frame = CGRect(origin: .zero, size: placement.canvas)
+        for (page, view) in mounted {
+            view.isHidden = !pages.contains(page)
+            if !view.isHidden {
+                view.frame = index.frame(at: page)
+                view.setContentsScale(contentsScale)
+            }
         }
     }
 
     func visiblePageIndices(in rect: CGRect) -> [Int] {
-        pageViews.compactMap { view in
-            view.frame.intersects(rect) ? view.pageIndex : nil
-        }
+        index.visible(in: rect)
     }
 
-    func pageFrame(at index: Int) -> CGRect {
-        pageViews[index].frame
+    func pageFrame(at page: Int) -> CGRect {
+        index.frame(at: page)
     }
 
     func setImage(_ image: CGImage?, at index: Int, contentsScale: CGFloat) {
-        pageViews[index].setImage(image, contentsScale: contentsScale)
+        mounted[index]?.setImage(image, contentsScale: contentsScale)
     }
 
     func setHighlights(
@@ -340,7 +386,7 @@ final class CoveDocumentView: NSView {
         zoom: CGFloat,
         rotation: Int
     ) {
-        pageViews[index].setHighlights(matches, selected: selected, zoom: zoom, rotation: rotation)
+        mounted[index]?.setHighlights(matches, selected: selected, zoom: zoom, rotation: rotation)
     }
 
     func setTextSelection(
@@ -349,17 +395,13 @@ final class CoveDocumentView: NSView {
         zoom: CGFloat,
         rotation: Int
     ) {
-        pageViews[index].setTextSelection(selection, zoom: zoom, rotation: rotation)
+        mounted[index]?.setTextSelection(selection, zoom: zoom, rotation: rotation)
     }
 
-    func clearImages() {
-        for view in pageViews {
-            view.setImage(nil, contentsScale: view.layer?.contentsScale ?? 1)
-        }
-    }
 }
 
 final class CoveScrollView: NSScrollView {
+    override var acceptsFirstResponder: Bool { true }
     let readingView = CoveDocumentView(frame: .zero)
     var magnificationBeganHandler: (() -> Void)?
     var magnificationEndedHandler: ((NSEvent) -> Void)?
@@ -393,6 +435,24 @@ final class CoveScrollView: NSScrollView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("CoveScrollView is created programmatically")
+    }
+
+    var turnPage: ((Int) -> Bool)?
+    private var turnedDuringGesture = false
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.phase.contains(.began) { turnedDuringGesture = false }
+        if turnedDuringGesture && (!event.momentumPhase.isEmpty || !event.phase.isEmpty) { return }
+        let delta = event.scrollingDeltaY
+        let bounds = contentView.bounds
+        let atEdge = delta < 0 ? bounds.maxY >= readingView.frame.height - 0.5 : bounds.minY <= 0.5
+        if atEdge, abs(delta) > abs(event.scrollingDeltaX), event.momentumPhase.isEmpty,
+           !event.phase.contains(.ended), !event.phase.contains(.cancelled),
+           turnPage?(delta < 0 ? 1 : -1) == true {
+            turnedDuringGesture = !event.phase.isEmpty
+            return
+        }
+        super.scrollWheel(with: event)
     }
 
     override func magnify(with event: NSEvent) {
@@ -464,10 +524,16 @@ final class CoveWindow: NSWindow {
         fatalError("CoveWindow is created programmatically")
     }
 
-    override func keyDown(with event: NSEvent) {
-        if let owner = keyHandlerOwner, CoveKeyHandler.handle(event: event, owner: owner) {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if keyHandlerOwner?.handleKey(event, equivalent: true) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        // Route page keys before NSScrollView consumes them as screen scrolls.
+        if event.type == .keyDown, keyHandlerOwner?.handleKey(event, equivalent: false) == true {
             return
         }
-        super.keyDown(with: event)
+        super.sendEvent(event)
     }
 }

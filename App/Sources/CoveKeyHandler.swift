@@ -1,47 +1,79 @@
 import AppKit
 
 enum CoveKeyHandler {
-    static func handle(event: NSEvent, owner: CoveWindowController) -> Bool {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard !modifiers.contains(.command),
-              !modifiers.contains(.control),
-              !modifiers.contains(.option) else {
-            return false
-        }
+    enum SlideAction { case next, previous, exit }
 
-        switch event.charactersIgnoringModifiers {
-        case " ":
-            owner.scrollByScreen(modifiers.contains(.shift) ? -1 : 1)
-        case "j":
-            owner.scrollBySmall(1)
-        case "k":
-            owner.scrollBySmall(-1)
-        case "n":
-            owner.scrollToRelativePage(1)
-        case "p":
-            owner.scrollToRelativePage(-1)
-        case "g":
-            owner.scrollToPage(0)
-        case "G":
-            owner.scrollToPage(Int(owner.coreDocument.pageCount - 1))
-        default:
-            switch event.keyCode {
-            case 121: // Page Down
-                owner.scrollByScreen(1)
-            case 116: // Page Up
-                owner.scrollByScreen(-1)
-            case 125: // Down
-                owner.scrollBySmall(1)
-            case 126: // Up
-                owner.scrollBySmall(-1)
-            case 115: // Home
-                owner.scrollToPage(0)
-            case 119: // End
-                owner.scrollToPage(Int(owner.coreDocument.pageCount - 1))
-            default:
-                return false
+    static func presentationKey(code: UInt16, characters: String?,
+                                flags: NSEvent.ModifierFlags) -> SlideAction? {
+        guard flags.intersection([.command, .control, .option]).isEmpty else { return nil }
+        switch code {
+        case 53: return .exit
+        case 121, 124, 125: return .next
+        case 116, 123, 126: return .previous
+        default: break
+        }
+        switch characters {
+        case " ": return flags.contains(.shift) ? .previous : .next
+        case "n": return .next
+        case "p": return .previous
+        default: return nil
+        }
+    }
+
+    enum Action: Equatable {
+        case screen(Int), small(Int), page(Int), first, last
+        case previousTab, nextTab, zoomIn, fullScreen, closeSearch
+    }
+
+    // Menu equivalents remain on the AppKit responder chain. Only handle
+    // aliases and reading keys for which AppKit has different defaults.
+    static func action(keyCode: UInt16, characters: String?, flags: NSEvent.ModifierFlags,
+                       reading: Bool, hasTabs: Bool, searchVisible: Bool,
+                       fullScreen: Bool) -> Action? {
+        let modifiers = flags.intersection([.command, .control, .option, .shift])
+        if keyCode == 48, hasTabs {
+            if modifiers == .control { return .nextTab }
+            if modifiers == [.control, .shift] { return .previousTab }
+        }
+        if (modifiers == .command || modifiers == [.command, .shift]), characters == "+" {
+            return .zoomIn
+        }
+        if keyCode == 103, modifiers.isEmpty { return .fullScreen } // F11
+        guard reading else { return nil }
+        if modifiers == .shift {
+            switch characters {
+            case " ": return .screen(-1)
+            case "G", "g": return .last
+            default: return nil
             }
         }
-        return true
+        guard modifiers.isEmpty else { return nil }
+        switch keyCode {
+        case 53: // Escape
+            if searchVisible { return .closeSearch }
+            return fullScreen ? .fullScreen : nil
+        case 121: return .page(1)
+        case 116: return .page(-1)
+        case 125: return .small(1)
+        case 126: return .small(-1)
+        case 115: return .first
+        case 119: return .last
+        default: break
+        }
+        switch characters {
+        case " ": return .screen(1)
+        case "j": return .small(1)
+        case "k": return .small(-1)
+        case "n": return .page(1)
+        case "p": return .page(-1)
+        case "g": return .first
+        default: return nil
+        }
+    }
+
+    static func pageIndex(_ input: String, count: Int) -> Int? {
+        guard let page = Int(input.trimmingCharacters(in: .whitespacesAndNewlines)),
+              page > 0, page <= count else { return nil }
+        return page - 1
     }
 }

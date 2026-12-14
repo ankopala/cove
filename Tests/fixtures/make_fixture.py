@@ -36,7 +36,8 @@ ET
 """.encode("ascii")
 
 
-def make_pdf(page_count: int, navigation: bool = False) -> bytes:
+def make_pdf(page_count: int, navigation: bool = False, vector: bool = False, a4: bool = False) -> bytes:
+    media = "595 842" if a4 else "360 220"
     font_object = 3 + page_count * 2
     outline_root = font_object + 1
     chapter_one = font_object + 2
@@ -51,8 +52,11 @@ def make_pdf(page_count: int, navigation: bool = False) -> bytes:
         f"<< /Type /Pages /Kids [{kids}] /Count {page_count} >>".encode("ascii"),
     ]
 
+    shapes = b"".join(
+        f"{i % 320} {i % 200} 3 3 re f\n".encode("ascii") for i in range(1000)
+    ) if vector else b""
     for index in range(page_count):
-        content = page_content(index + 1, navigation=navigation)
+        content = page_content(index + 1, navigation=navigation) + shapes
         content_object = 4 + index * 2
         annotations = (
             f" /Annots [{internal_link} 0 R {external_link} 0 R]"
@@ -60,7 +64,7 @@ def make_pdf(page_count: int, navigation: bool = False) -> bytes:
             else ""
         )
         objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 220] "
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {media}] "
             f"/Resources << /Font << /F1 {font_object} 0 R >> >> "
             f"/Contents {content_object} 0 R{annotations} >>".encode("ascii")
         )
@@ -110,6 +114,8 @@ def make_pdf(page_count: int, navigation: bool = False) -> bytes:
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--pages", type=int, default=1)
+parser.add_argument("--a4", action="store_true", help="Use a 595 by 842 point page")
+parser.add_argument("--vector", action="store_true", help="Add 1000 vector rectangles per page")
 parser.add_argument("--navigation", action="store_true", help="Add an outline and internal/external links")
 parser.add_argument(
     "--output",
@@ -122,7 +128,7 @@ if args.pages < 1:
 if args.navigation and args.pages < 3:
     parser.error("--navigation requires at least 3 pages")
 
-pdf_bytes = make_pdf(args.pages, navigation=args.navigation)
+pdf_bytes = make_pdf(args.pages, navigation=args.navigation, vector=args.vector, a4=args.a4)
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_bytes(pdf_bytes)
 print(f"Wrote {args.output} ({args.pages} pages, {len(pdf_bytes)} bytes)")
