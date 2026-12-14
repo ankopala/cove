@@ -21,6 +21,7 @@ enum CoveKeyHandler {
     }
 
     enum Action: Equatable {
+        case toggleScroll, stopScroll, adjustScroll(Int)
         case screen(Int), small(Int), page(Int), first, last
         case previousTab, nextTab, zoomIn, fullScreen, closeSearch
     }
@@ -29,7 +30,7 @@ enum CoveKeyHandler {
     // aliases and reading keys for which AppKit has different defaults.
     static func action(keyCode: UInt16, characters: String?, flags: NSEvent.ModifierFlags,
                        reading: Bool, hasTabs: Bool, searchVisible: Bool,
-                       fullScreen: Bool) -> Action? {
+                       fullScreen: Bool, scrolling: Bool = false) -> Action? {
         let modifiers = flags.intersection([.command, .control, .option, .shift])
         if keyCode == 48, hasTabs {
             if modifiers == .control { return .nextTab }
@@ -48,6 +49,12 @@ enum CoveKeyHandler {
             }
         }
         guard modifiers.isEmpty else { return nil }
+        if characters == "a" { return .toggleScroll }
+        if scrolling {
+            if keyCode == 53 || characters == " " { return .stopScroll }
+            if characters == "[" { return .adjustScroll(-1) }
+            if characters == "]" { return .adjustScroll(1) }
+        }
         switch keyCode {
         case 53: // Escape
             if searchVisible { return .closeSearch }

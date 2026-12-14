@@ -4,6 +4,13 @@ import QuartzCore
 
 final class CovePageLayerView: NSView {
     let pageIndex: Int
+    var crop: CovePageCrop = .off {
+        didSet {
+            guard oldValue != crop else { return }
+            bitmap?.contentsRect = crop.contentsRect
+            needsLayout = true
+        }
+    }
     private var pageNumberLayer: CATextLayer?
     private var highlightLayers: [CAShapeLayer] = []
     private var highlightMatches: [CoveSearchMatch] = []
@@ -64,6 +71,7 @@ final class CovePageLayerView: NSView {
         // only display rendered CGImages and must not allocate an AppKit
         // backing store for every page in a thousand-page document.
         layer = CALayer()
+        layer?.masksToBounds = true
         wantsLayer = true
         layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.18).cgColor
         layer?.borderColor = NSColor.separatorColor.cgColor
@@ -101,14 +109,25 @@ final class CovePageLayerView: NSView {
         trackingArea = area
     }
 
+    // MuPDF uses the full page with a top-left origin. AppKit page layers
+    // have a bottom-left origin and only cover the visible portion.
+    func fullPagePoint(_ local: CGPoint) -> CGPoint {
+        let full = crop.fullFrame(in: bounds)
+        return CGPoint(x: local.x - full.minX, y: full.maxY - local.y)
+    }
+
+    func layerPoint(_ point: CGPoint) -> CGPoint {
+        let full = crop.fullFrame(in: bounds)
+        return CGPoint(x: full.minX + point.x, y: full.maxY - point.y)
+    }
+
     private func displayPoint(for event: NSEvent, clamped: Bool = false) -> CGPoint {
-        let local = convert(event.locationInWindow, from: nil)
-        let point = CGPoint(x: local.x, y: bounds.height - local.y)
-        guard clamped else { return point }
-        return CGPoint(
-            x: min(bounds.width, max(0, point.x)),
-            y: min(bounds.height, max(0, point.y))
-        )
+        var local = convert(event.locationInWindow, from: nil)
+        if clamped {
+            local.x = min(bounds.maxX, max(bounds.minX, local.x))
+            local.y = min(bounds.maxY, max(bounds.minY, local.y))
+        }
+        return fullPagePoint(local)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -175,9 +194,9 @@ final class CovePageLayerView: NSView {
             )
             guard let first = points.first else { continue }
             let path = CGMutablePath()
-            path.move(to: CGPoint(x: first.x, y: bounds.height - first.y))
+            path.move(to: layerPoint(first))
             for point in points.dropFirst() {
-                path.addLine(to: CGPoint(x: point.x, y: bounds.height - point.y))
+                path.addLine(to: layerPoint(point))
             }
             path.closeSubpath()
 
@@ -227,9 +246,9 @@ final class CovePageLayerView: NSView {
                 )
                 guard let first = points.first else { continue }
                 let path = CGMutablePath()
-                path.move(to: CGPoint(x: first.x, y: bounds.height - first.y))
+                path.move(to: layerPoint(first))
                 for point in points.dropFirst() {
-                    path.addLine(to: CGPoint(x: point.x, y: bounds.height - point.y))
+                    path.addLine(to: layerPoint(point))
                 }
                 path.closeSubpath()
 
@@ -255,6 +274,7 @@ final class CovePageLayerView: NSView {
             if bitmap == nil {
                 let page = CALayer()
                 page.contentsGravity = .resize
+                page.contentsRect = crop.contentsRect
                 page.frame = bounds
                 applyPageColors(to: page)
                 layer?.insertSublayer(page, at: 0)
@@ -310,7 +330,8 @@ final class CoveDocumentView: NSView {
     var pageViews: Dictionary<Int, CovePageLayerView>.Values { mounted.values }
     var configurePage: ((CovePageLayerView) -> Void)?
     private(set) var index = CovePageIndex()
-    private var basePageSizes: [CGSize] = []
+    var crop: CovePageCrop = .off
+    private(set) var basePageSizes: [CGSize] = []
     private var rotation: Int = 0
 
     let margin: CGFloat = 16
@@ -331,6 +352,7 @@ final class CoveDocumentView: NSView {
         }
         for page in retained where index.pages.contains(page) && mounted[page] == nil {
             let view = CovePageLayerView(pageIndex: page)
+            view.crop = crop
             view.frame = index.frame(at: page)
             view.setContentsScale(contentsScale)
             view.setPlaceholderVisible(true)
@@ -352,7 +374,7 @@ final class CoveDocumentView: NSView {
         self.rotation = rotation
         let pages = mode.pages(at: page, count: basePageSizes.count)
         let sizes = pages.map { index in
-            let size = pageSize(at: index)
+            let size = crop.visibleSize(pageSize(at: index))
             return CGSize(width: size.width * zoom, height: size.height * zoom)
         }
         let placement = mode.place(sizes, viewport: viewport, margin: margin, gap: gutter)
@@ -361,6 +383,7 @@ final class CoveDocumentView: NSView {
         for (page, view) in mounted {
             view.isHidden = !pages.contains(page)
             if !view.isHidden {
+                view.crop = crop
                 view.frame = index.frame(at: page)
                 view.setContentsScale(contentsScale)
             }
@@ -373,6 +396,11 @@ final class CoveDocumentView: NSView {
 
     func pageFrame(at page: Int) -> CGRect {
         index.frame(at: page)
+    }
+
+    func hasImage(at index: Int) -> Bool {
+        guard let view = mounted[index] else { return false }
+        return !view.isHidden && view.hasImage
     }
 
     func setImage(_ image: CGImage?, at index: Int, contentsScale: CGFloat) {
@@ -530,6 +558,11 @@ final class CoveWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .magnify:
+            keyHandlerOwner?.stopAutoScroll()
+        default: break
+        }
         // Route page keys before NSScrollView consumes them as screen scrolls.
         if event.type == .keyDown, keyHandlerOwner?.handleKey(event, equivalent: false) == true {
             return

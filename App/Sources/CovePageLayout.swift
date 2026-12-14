@@ -2,13 +2,16 @@ import CoreGraphics
 import Foundation
 
 enum CovePageLayout: String, CaseIterable, Codable {
-    case continuous, single, facing
+    case continuous, single, facing, facingRTL
+
+    var isSpread: Bool { self == .facing || self == .facingRTL }
 
     var title: String {
         switch self {
         case .continuous: return "Continuous"
         case .single: return "Single Page"
         case .facing: return "Two Pages"
+        case .facingRTL: return "Two Pages (RTL)"
         }
     }
 
@@ -18,7 +21,7 @@ enum CovePageLayout: String, CaseIterable, Codable {
         switch self {
         case .continuous: return 0..<count
         case .single: return index..<(index + 1)
-        case .facing:
+        case .facing, .facingRTL:
             let first = index - index % 2
             return first..<min(count, first + 2)
         }
@@ -26,7 +29,7 @@ enum CovePageLayout: String, CaseIterable, Codable {
 
     func destination(from page: Int, by delta: Int, count: Int) -> Int {
         guard count > 0 else { return 0 }
-        if self != .facing { return min(count - 1, max(0, page + delta)) }
+        if !isSpread { return min(count - 1, max(0, page + delta)) }
         let start = page - page % 2
         let target = start + delta * 2
         return (0..<count).contains(target) ? target : page
@@ -36,7 +39,7 @@ enum CovePageLayout: String, CaseIterable, Codable {
     // measured in screen points, independent of magnification.
     func place(_ sizes: [CGSize], viewport: CGSize, margin: CGFloat, gap: CGFloat)
         -> (canvas: CGSize, frames: [CGRect]) {
-        let horizontal = self == .facing
+        let horizontal = isSpread
         let gaps = CGFloat(max(0, sizes.count - 1)) * gap
         let width = horizontal ? sizes.reduce(gaps) { $0 + $1.width } : sizes.map(\.width).max() ?? 0
         let height = horizontal ? sizes.map(\.height).max() ?? 0 : sizes.reduce(gaps) { $0 + $1.height }
@@ -45,7 +48,9 @@ enum CovePageLayout: String, CaseIterable, Codable {
         var x = (canvas.width - width) / 2
         var y = self == .continuous ? margin : (canvas.height - height) / 2
         let frames = sizes.map { size in
-            let frame = CGRect(x: horizontal ? x : (canvas.width - size.width) / 2,
+            // Keep frames indexed by document page even when mirrored.
+            let column = self == .facingRTL ? canvas.width - x - size.width : x
+            let frame = CGRect(x: horizontal ? column : (canvas.width - size.width) / 2,
                                y: horizontal ? (canvas.height - size.height) / 2 : y,
                                width: size.width, height: size.height)
             if horizontal { x += size.width + gap } else { y += size.height + gap }
@@ -105,5 +110,27 @@ struct CovePageIndex {
             result.formUnion(max(0, page - 2)...min(count - 1, page + 2))
         }
         return result
+    }
+}
+
+// Symmetric trims are fractions of the rotated page dimensions. The render
+// cache keeps the full bitmap so changing the trim never loses source pixels.
+enum CovePageCrop: Int, CaseIterable, Codable {
+    case off = 0, small = 5, medium = 10, large = 15
+
+    var title: String { self == .off ? "Off" : "\(rawValue)% per edge" }
+    private var fraction: CGFloat { CGFloat(rawValue) / 100 }
+
+    var contentsRect: CGRect {
+        CGRect(x: 0, y: 0, width: 1, height: 1).insetBy(dx: fraction, dy: fraction)
+    }
+
+    func visibleSize(_ full: CGSize) -> CGSize {
+        CGSize(width: full.width * contentsRect.width, height: full.height * contentsRect.height)
+    }
+
+    func fullFrame(in visible: CGRect) -> CGRect {
+        let ratio = fraction / (1 - 2 * fraction)
+        return visible.insetBy(dx: -visible.width * ratio, dy: -visible.height * ratio)
     }
 }

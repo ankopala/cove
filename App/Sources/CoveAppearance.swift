@@ -64,10 +64,11 @@ final class CoveStatusBar: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(layout: CovePageLayout, page: String, total: Int, percent: Int) {
+    func update(layout: CovePageLayout, page: String, total: Int, percent: Int, speed: Int? = nil) {
         let position = "\(page) / \(total)"
         let magnification = "\(percent)%"
-        if mode.stringValue != layout.title { mode.stringValue = layout.title }
+        let label = speed.map { "Auto · \($0) pt/s" } ?? layout.title
+        if mode.stringValue != label { mode.stringValue = label }
         if pages.stringValue != position { pages.stringValue = position }
         if zoom.stringValue != magnification { zoom.stringValue = magnification }
     }

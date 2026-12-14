@@ -1,6 +1,9 @@
 #import "CoveDocument.h"
 
 #import <mupdf/fitz.h>
+#ifdef COVE_DJVU
+#import "CoveDjVuDocument.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -742,6 +745,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 }
 
 @implementation CoveDocument {
+    id<CovePageSource> _alternate;
     fz_context *_context;
     fz_document *_document;
     CoveListEntry _lists[CoveListLimit];
@@ -766,6 +770,16 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     if (self == nil) {
         return nil;
     }
+
+#ifdef COVE_DJVU
+    NSString *extension = url.pathExtension.lowercaseString;
+    if ([extension isEqualToString:@"djvu"] || [extension isEqualToString:@"djv"]) {
+        _alternate = [[CoveDjVuDocument alloc] initWithContentsOfURL:url error:error];
+        if (!_alternate) return nil;
+        _pageCount = _alternate.pageCount;
+        return self;
+    }
+#endif
 
     fz_context *context = NULL;
     fz_document *document = NULL;
@@ -794,10 +808,13 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     return self;
 }
 
+- (BOOL)supportsTextSelection { return _context != NULL; }
+
 - (CGSize)pageSizeAtIndex:(NSInteger)index
                  rotation:(NSInteger)rotation
                     error:(NSError **)error
 {
+    if (_alternate) return [_alternate pageSizeAtIndex:index rotation:rotation error:error];
     NSInteger normalizedRotation = CoveNormalizedRotation(rotation);
     if (_context == NULL || _document == NULL) {
         if (error != NULL) {
@@ -844,6 +861,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
                        rotation:(NSInteger)rotation
                           error:(NSError **)error
 {
+    if (_alternate) return [_alternate renderPageAtIndex:index scale:scale rotation:rotation error:error];
     NSInteger normalizedRotation = CoveNormalizedRotation(rotation);
     if (_context == NULL || _document == NULL) {
         if (error != NULL) {
@@ -895,6 +913,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
                                             query:(NSString *)query
                                             error:(NSError **)error
 {
+    if (_alternate) return @[];
     if (_context == NULL || _document == NULL) {
         if (error != NULL) {
             *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
@@ -964,6 +983,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 
 - (CGRect)pageBoundsAtIndex:(NSInteger)index error:(NSError **)error
 {
+    if (_alternate) return (CGRect){CGPointZero, [_alternate pageSizeAtIndex:index rotation:0 error:error]};
     if (_context == NULL || _document == NULL) {
         if (error != NULL) {
             *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
@@ -991,6 +1011,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 
 - (NSArray<CoveOutlineItem *> *)outlineWithError:(NSError **)error
 {
+    if (_alternate) return @[];
     if (_context == NULL || _document == NULL) {
         if (error != NULL) {
             *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
@@ -1014,6 +1035,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 
 - (NSArray<CovePageLink *> *)linksOnPageAtIndex:(NSInteger)index error:(NSError **)error
 {
+    if (_alternate) return @[];
     if (_context == NULL || _document == NULL) {
         if (error != NULL) {
             *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
@@ -1057,6 +1079,10 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 
 - (CoveLinkDestination *)resolveLinkDestination:(NSString *)uri error:(NSError **)error
 {
+    if (_alternate) {
+        if (error) *error = CoveDocumentMakeError(CoveDocumentErrorEngine, @"DjVu links are unsupported.");
+        return nil;
+    }
     if (_context == NULL || _document == NULL) {
         if (error != NULL) {
             *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
@@ -1097,6 +1123,10 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
                                  toPoint:(CGPoint)endPoint
                                    error:(NSError **)error
 {
+    if (_alternate) {
+        if (error) *error = CoveDocumentMakeError(CoveDocumentErrorInvalidSelection, @"DjVu text selection is unsupported.");
+        return nil;
+    }
     if (_context == NULL || _document == NULL) {
         if (error != NULL) {
             *error = CoveDocumentMakeError(CoveDocumentErrorClosed, @"The document is closed.");
@@ -1144,6 +1174,8 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 
 - (void)close
 {
+    [_alternate close];
+    _alternate = nil;
     fz_context *context = _context;
     fz_document *document = _document;
     for (auto &entry : _lists) {

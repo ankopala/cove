@@ -3,6 +3,7 @@ import Foundation
 struct CoveReadingPosition: Codable, Equatable {
     let page: Int
     let layout: CovePageLayout?
+    let crop: CovePageCrop?
     let zoom: CGFloat
     let rotation: Int
     // Viewport center X and top Y relative to the page. Y can be negative
@@ -11,13 +12,20 @@ struct CoveReadingPosition: Codable, Equatable {
     let topY: CGFloat
 
     init(page: Int, zoom: CGFloat, rotation: Int, frame: CGRect, viewport: CGRect,
-         layout: CovePageLayout = .continuous) {
+         layout: CovePageLayout = .continuous, crop: CovePageCrop = .off) {
+        self.crop = crop
         self.layout = layout
         self.page = page
         self.zoom = zoom
         self.rotation = rotation
         centerX = (viewport.midX - frame.minX) / frame.width
         topY = (viewport.minY - frame.minY) / frame.height
+    }
+
+    func isValid(pageCount: Int) -> Bool {
+        (0..<pageCount).contains(page) &&
+            (CoveZoom.minimum...CoveZoom.maximum).contains(zoom) &&
+            [0, 90, 180, 270].contains(rotation) && centerX.isFinite && topY.isFinite
     }
 
     func origin(in frame: CGRect, viewportWidth: CGFloat) -> CGPoint {
@@ -45,10 +53,7 @@ struct CoveReadingHistory {
 
     func position(for document: URL, pageCount: Int) -> CoveReadingPosition? {
         guard let value = try? entries()[document.standardizedFileURL.path],
-              (0..<pageCount).contains(value.page),
-              (CoveZoom.minimum...CoveZoom.maximum).contains(value.zoom),
-              [0, 90, 180, 270].contains(value.rotation),
-              value.centerX.isFinite, value.topY.isFinite else { return nil }
+              value.isValid(pageCount: pageCount) else { return nil }
         return value
     }
 
@@ -98,6 +103,69 @@ extension CoveReadingHistory {
             }
             guard let first = paths.first else { return nil }
             return CoveTabGroup(paths: paths, selected: paths.contains(group.selected) ? group.selected : first)
+        }
+    }
+}
+
+struct CoveBookmark: Codable, Equatable {
+    let position: CoveReadingPosition
+    var name: String
+
+    var title: String {
+        let page = "Page \(position.page + 1)"
+        return name.isEmpty ? page : "\(page) — \(name)"
+    }
+}
+
+// Keep explicit bookmarks independent of automatic history and session settings.
+// A decode failure must never cause the next edit to overwrite the original file.
+extension CoveReadingHistory {
+    private var bookmarkFile: URL {
+        file.deletingLastPathComponent().appending(path: "bookmarks.json")
+    }
+
+    private func bookmarkRecords() throws -> [String: [CoveBookmark]] {
+        do {
+            return try JSONDecoder().decode([String: [CoveBookmark]].self, from: Data(contentsOf: bookmarkFile))
+        } catch CocoaError.fileReadNoSuchFile {
+            return [:]
+        }
+    }
+
+    func bookmarks(for document: URL, pageCount: Int) throws -> [CoveBookmark] {
+        let values = try bookmarkRecords()[document.standardizedFileURL.path] ?? []
+        return values.filter { $0.position.isValid(pageCount: pageCount) }
+            .sorted { $0.position.page < $1.position.page }
+    }
+
+    private func editBookmarks(for document: URL, edit: (inout [CoveBookmark]) -> Void) throws {
+        let key = document.standardizedFileURL.path
+        var records = try bookmarkRecords()
+        var values = records[key] ?? []
+        edit(&values)
+        records[key] = values.isEmpty ? nil : values
+        try FileManager.default.createDirectory(at: bookmarkFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try JSONEncoder().encode(records).write(to: bookmarkFile, options: .atomic)
+    }
+
+    func toggleBookmark(_ position: CoveReadingPosition, for document: URL, pageCount: Int) throws {
+        guard position.isValid(pageCount: pageCount) else {
+            throw NSError(
+                domain: "com.ankopala.cove.bookmarks", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "The current reading position is unavailable."])
+        }
+        try editBookmarks(for: document) { values in
+            let exists = values.contains { $0.position.page == position.page && $0.position.isValid(pageCount: pageCount) }
+            values.removeAll { $0.position.page == position.page }
+            if !exists { values.append(CoveBookmark(position: position, name: "")) }
+        }
+    }
+
+    func renameBookmark(page: Int, for document: URL, name: String) throws {
+        try editBookmarks(for: document) { values in
+            guard let index = values.firstIndex(where: { $0.position.page == page }) else { return }
+            values[index].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 }

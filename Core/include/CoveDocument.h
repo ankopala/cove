@@ -101,26 +101,30 @@ typedef NS_ERROR_ENUM(CoveDocumentErrorDomain, CoveDocumentError) {
 + (instancetype)new NS_UNAVAILABLE;
 @end
 
-@interface CoveDocument : NSObject
-
+@protocol CovePageSource <NSObject>
 @property (nonatomic, readonly) NSInteger pageCount;
+- (CGSize)pageSizeAtIndex:(NSInteger)index
+                 rotation:(NSInteger)rotation
+                    error:(NSError **)error;
+
+// Rotation is clockwise in degrees and must be a multiple of 90.
+// The returned image owns its pixel memory independently of the decoder.
+- (nullable CGImageRef)renderPageAtIndex:(NSInteger)index
+                                   scale:(CGFloat)scale
+                                rotation:(NSInteger)rotation
+                                   error:(NSError **)error CF_RETURNS_RETAINED;
+
+- (void)close;
+@end
+
+@interface CoveDocument : NSObject <CovePageSource>
+@property (nonatomic, readonly) BOOL supportsTextSelection;
 
 - (nullable instancetype)initWithContentsOfURL:(NSURL *)url
                                          error:(NSError **)error NS_DESIGNATED_INITIALIZER;
 
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
-
-- (CGSize)pageSizeAtIndex:(NSInteger)index
-                 rotation:(NSInteger)rotation
-                    error:(NSError **)error;
-
-// Rotation is clockwise in degrees and must be a multiple of 90.
-// The returned image owns its pixel memory independently of MuPDF.
-- (nullable CGImageRef)renderPageAtIndex:(NSInteger)index
-                                   scale:(CGFloat)scale
-                                rotation:(NSInteger)rotation
-                                   error:(NSError **)error CF_RETURNS_RETAINED;
 
 // Case-insensitive MuPDF text search. Returned quads are in unscaled page
 // coordinates with a top-left origin; pageBounds preserves non-zero origins.
@@ -140,8 +144,6 @@ typedef NS_ERROR_ENUM(CoveDocumentErrorDomain, CoveDocumentError) {
                                         fromPoint:(CGPoint)startPoint
                                           toPoint:(CGPoint)endPoint
                                             error:(NSError **)error;
-
-- (void)close;
 
 @end
 

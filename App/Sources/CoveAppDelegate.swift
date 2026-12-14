@@ -2,7 +2,9 @@ import AppKit
 import Darwin
 import UniformTypeIdentifiers
 
-final class CoveAppDelegate: NSObject, NSApplicationDelegate {
+final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
+    private let recentMenu = NSMenu(title: "Open Recent")
+    private let bookmarkMenu = NSMenu(title: "Bookmarks")
     private var windowControllers: [CoveWindowController] = []
     private var history: CoveReadingHistory? = .user
     private let nightItem = NSMenuItem(title: "Night Reading", action: #selector(toggleNight(_:)), keyEquivalent: "n")
@@ -99,7 +101,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
                 fputs("First screen timed out.\n", stderr)
                 exit(EXIT_FAILURE)
             }
-            guard window.isVisible, reader.firstScreenReadyForTesting else { return }
+            guard window.isVisible, reader.visibleImagesReady else { return }
             timer.invalidate()
             window.displayIfNeeded()
             CATransaction.flush()
@@ -118,6 +120,18 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         reader.setLayout(.single)
         reader.scrollToPage(3)
         guard reader.visiblePagesForTesting == [3] else { return false }
+        reader.toggleThumbnails()
+        guard reader.thumbnailSelectionForTesting == 3 else { return false }
+        reader.selectThumbnailForTesting(7)
+        guard reader.currentPageForTesting == 7 else { return false }
+        reader.scrollToPage(3)
+        guard reader.thumbnailSelectionForTesting == 3 else { return false }
+        reader.toggleOutline(nil)
+        guard !reader.thumbnailsVisible, reader.outlineVisible else { return false }
+        reader.toggleThumbnails()
+        guard !reader.outlineVisible, reader.thumbnailSelectionForTesting == 3 else { return false }
+        reader.toggleThumbnails()
+        guard !reader.thumbnailsVisible, reader.currentPageForTesting == 3 else { return false }
         reader.setLayout(.facing)
         guard reader.visiblePagesForTesting == [2, 3], reader.currentPageForTesting == 3 else { return false }
         reader.scrollToRelativePage(1)
@@ -132,6 +146,11 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         toggleStatus(nil)
         toggleNight(nil)
         guard reader.window?.title == reader.documentURL.lastPathComponent else { return false }
+        reader.setLayout(.facingRTL)
+        reader.setCrop(.medium)
+        guard reader.visiblePagesForTesting == [8, 9], reader.readingPosition.crop == .medium,
+              reader.readingPosition.layout == .facingRTL else { return false }
+        reader.setCrop(.off)
         reader.setLayout(.continuous)
         return reader.visiblePagesForTesting.contains(9)
     }
@@ -178,6 +197,8 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         reader.scrollToPage(6)
         reader.scrollBySmall(1)
         let expected = reader.readingPosition
+        toggleBookmark(nil)
+        guard reader.bookmarks?[expected.page]?.position == expected else { return false }
         reader.close()
         guard windowControllers.isEmpty, expected.page == 6, expected.topY > 0,
               open(url: url), let reopened = windowControllers.first else { return false }
@@ -195,7 +216,16 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         reopened.close()
         guard open(url: url), let finalReader = windowControllers.first else { return false }
         let restored = finalReader.readingPosition
-        return restored.page == overlap.page && abs(restored.topY - overlap.topY) < 0.001
+        guard restored.page == overlap.page, abs(restored.topY - overlap.topY) < 0.001 else { return false }
+        menuNeedsUpdate(bookmarkMenu)
+        guard let item = bookmarkMenu.items.first(where: { $0.action == #selector(jumpToBookmark(_:)) }) else {
+            return false
+        }
+        jumpToBookmark(item)
+        let jumped = finalReader.readingPosition
+        guard jumped.page == expected.page, abs(jumped.topY - expected.topY) < 0.001 else { return false }
+        toggleBookmark(nil)
+        return finalReader.bookmarks?.isEmpty == true
     }
 
     private func startReaderNavigationStressTest() {
@@ -527,6 +557,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         let url = url.standardizedFileURL
         if let existing = windowControllers.first(where: { $0.documentURL.path == url.path })?.window {
             existing.makeKeyAndOrderFront(nil)
+            if !restoring && !isReaderTest { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
             return existing
         }
         do {
@@ -547,6 +578,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
             welcomeWindow?.close()
             welcomeWindow = nil
             controller.start()
+            if !restoring && !isReaderTest { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
             return window
         } catch {
             if CommandLine.arguments.contains("--reader-benchmark") {
@@ -609,7 +641,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         let extensions = [
-            "pdf", "xps", "oxps", "cbz", "epub", "fb2",
+            "pdf", "djvu", "djv", "xps", "oxps", "cbz", "epub", "fb2",
             "jpg", "jpeg", "png", "tiff", "tif", "gif", "bmp", "webp"
         ]
         panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
@@ -659,6 +691,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func fitPage(_ sender: Any?) { activeReader?.fitPage(sender) }
     @objc private func rotateLeft(_ sender: Any?) { activeReader?.rotateLeft(sender) }
     @objc private func rotateRight(_ sender: Any?) { activeReader?.rotateRight(sender) }
+    @objc private func toggleThumbnails(_ sender: Any?) { activeReader?.toggleThumbnails() }
     @objc private func toggleOutline(_ sender: Any?) { activeReader?.toggleOutline(sender) }
     @objc private func showSearch(_ sender: Any?) { activeReader?.showSearch(sender) }
     @objc private func findNext(_ sender: Any?) { activeReader?.findNext(sender) }
@@ -682,6 +715,8 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "File")
         let openItem = fileMenu.addItem(withTitle: "Open…", action: #selector(openPanel(_:)), keyEquivalent: "o")
         openItem.target = self
+        recentMenu.delegate = self
+        fileMenu.addItem(withTitle: recentMenu.title, action: nil, keyEquivalent: "").submenu = recentMenu
         addViewItem(to: fileMenu, title: "New Tab…", action: #selector(openPanel(_:)), key: "t")
         fileMenu.addItem(withTitle: "Close Tab", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenu.addItem(.separator())
@@ -713,6 +748,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
         addViewItem(to: viewMenu, title: "Fit Width", action: #selector(fitWidth(_:)), key: "9")
         addViewItem(to: viewMenu, title: "Fit Page", action: #selector(fitPage(_:)), key: "8")
         viewMenu.addItem(.separator())
+        addViewItem(to: viewMenu, title: "Page Thumbnails", action: #selector(toggleThumbnails(_:)), key: "t", modifiers: [.command, .shift])
         addViewItem(to: viewMenu, title: "Table of Contents", action: #selector(toggleOutline(_:)), key: "d", modifiers: [.command, .shift])
         viewMenu.addItem(.separator())
         addViewItem(to: viewMenu, title: "Rotate Left", action: #selector(rotateLeft(_:)), key: "\u{f702}", modifiers: [.command, .shift])
@@ -723,6 +759,24 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
                                         keyEquivalent: String(index + 1))
             item.representedObject = mode.rawValue
         }
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Start Auto Scroll", action: #selector(CoveWindowController.toggleAutoScroll(_:)),
+                         keyEquivalent: "a").keyEquivalentModifierMask = [.command, .shift]
+        let speedMenu = NSMenu(title: "Auto Scroll Speed")
+        for speed in CoveAutoScroll.Speed.allCases {
+            let item = speedMenu.addItem(withTitle: "\(speed.rawValue) pt/s",
+                                         action: #selector(CoveWindowController.chooseScrollSpeed(_:)), keyEquivalent: "")
+            item.tag = speed.rawValue
+        }
+        viewMenu.addItem(withTitle: speedMenu.title, action: nil, keyEquivalent: "").submenu = speedMenu
+        viewMenu.addItem(.separator())
+        let cropMenu = NSMenu(title: "Crop Margins")
+        for crop in CovePageCrop.allCases {
+            let item = cropMenu.addItem(withTitle: crop.title, action: #selector(CoveWindowController.changeCrop(_:)),
+                                        keyEquivalent: "")
+            item.tag = crop.rawValue
+        }
+        viewMenu.addItem(withTitle: cropMenu.title, action: nil, keyEquivalent: "").submenu = cropMenu
         viewMenu.addItem(.separator())
         nightItem.target = self
         nightItem.keyEquivalentModifierMask = [.command, .shift]
@@ -739,6 +793,10 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
                          keyEquivalent: "f").keyEquivalentModifierMask = [.command, .control]
         viewItem.submenu = viewMenu
 
+        bookmarkMenu.delegate = self
+        addViewItem(to: bookmarkMenu, title: "Add Bookmark", action: #selector(toggleBookmark(_:)), key: "d")
+        mainMenu.addItem(withTitle: bookmarkMenu.title, action: nil, keyEquivalent: "").submenu = bookmarkMenu
+
         let windowItem = NSMenuItem()
         mainMenu.addItem(windowItem)
         let windowMenu = NSMenu(title: "Window")
@@ -751,6 +809,118 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate {
                            keyEquivalent: "")
         NSApp.windowsMenu = windowMenu
         NSApp.mainMenu = mainMenu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === recentMenu {
+            menu.removeAllItems()
+            let urls = isReaderTest ? [] : NSDocumentController.shared.recentDocumentURLs
+            let names = Dictionary(grouping: urls, by: \.lastPathComponent)
+            for url in urls {
+                let name = url.lastPathComponent
+                let title = names[name]?.count == 1 ? name : "\(name) — \(url.deletingLastPathComponent().path)"
+                let item = menu.addItem(withTitle: title, action: #selector(openRecent(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = url
+                item.toolTip = url.path
+            }
+            if urls.isEmpty {
+                menu.addItem(withTitle: "No Recent Documents", action: nil, keyEquivalent: "")
+            } else {
+                menu.addItem(.separator())
+                addViewItem(to: menu, title: "Clear Menu", action: #selector(clearRecent(_:)), key: "")
+            }
+            return
+        }
+        guard menu === bookmarkMenu, let toggle = menu.items.first else { return }
+        while menu.numberOfItems > 1 { menu.removeItem(at: menu.numberOfItems - 1) }
+        toggle.title = "Add Bookmark"
+        guard let reader = activeReader else { return }
+        guard let marks = reader.bookmarks else {
+            menu.addItem(withTitle: "Bookmarks Unavailable", action: nil, keyEquivalent: "")
+            return
+        }
+        let page = reader.readingPosition.page
+        if marks[page] != nil {
+            toggle.title = "Remove Bookmark"
+            addViewItem(to: menu, title: "Rename Bookmark…", action: #selector(renameBookmark(_:)), key: "")
+        }
+        if !marks.isEmpty { menu.addItem(.separator()) }
+        for index in marks.keys.sorted() {
+            guard let mark = marks[index] else { continue }
+            let item = menu.addItem(withTitle: mark.title, action: #selector(jumpToBookmark(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = reader.documentURL
+            item.tag = index
+            item.state = page == index ? .on : .off
+        }
+    }
+
+    @objc private func openRecent(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        open(url: url)
+    }
+
+    @objc private func clearRecent(_ sender: Any?) {
+        if !isReaderTest { NSDocumentController.shared.clearRecentDocuments(sender) }
+    }
+
+    @objc private func toggleBookmark(_ sender: Any?) {
+        guard let reader = activeReader, let history else { return }
+        reader.stopAutoScroll()
+        do {
+            try history.toggleBookmark(reader.readingPosition, for: reader.documentURL,
+                                       pageCount: Int(reader.coreDocument.pageCount))
+            reader.reloadBookmarks()
+        } catch { NSApp.presentError(error) }
+    }
+
+    @objc private func jumpToBookmark(_ sender: NSMenuItem) {
+        guard let reader = activeReader, sender.representedObject as? URL == reader.documentURL,
+              let mark = reader.bookmarks?[sender.tag] else { return }
+        reader.restorePosition(mark.position)
+    }
+
+    @objc private func renameBookmark(_ sender: Any?) {
+        guard let reader = activeReader, let window = reader.window, let history else { return }
+        reader.stopAutoScroll()
+        let url = reader.documentURL
+        let page = reader.readingPosition.page
+        guard let mark = reader.bookmarks?[page] else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename Bookmark"
+        let field = NSTextField(string: mark.name)
+        field.placeholderString = "Page \(page + 1)"
+        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { result in
+            guard result == .alertFirstButtonReturn else { return }
+            do {
+                try history.renameBookmark(page: page, for: url, name: field.stringValue)
+                reader.reloadBookmarks()
+            } catch { NSApp.presentError(error) }
+        }
+        field.selectText(nil)
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(toggleBookmark(_:)) || item.action == #selector(renameBookmark(_:))
+            || item.action == #selector(jumpToBookmark(_:)) {
+            return history != nil && activeReader?.window?.isKeyWindow == true
+        }
+        if item.action == #selector(toggleThumbnails(_:)) || item.action == #selector(toggleOutline(_:)) {
+            let reader = activeReader
+            let shown = item.action == #selector(toggleThumbnails(_:)) ? reader?.thumbnailsVisible : reader?.outlineVisible
+            item.state = shown == true ? .on : .off
+            return reader != nil
+        }
+        if item.action == #selector(showSearch(_:)) || item.action == #selector(findNext(_:))
+            || item.action == #selector(findPrevious(_:)) {
+            return activeReader?.coreDocument.supportsTextSelection == true
+        }
+        return true
     }
 
     private func addViewItem(

@@ -35,6 +35,23 @@ enum LayoutTests {
         precondition(pair.frames[0].maxX + 12 == pair.frames[1].minX)
         precondition(pair.frames[0].midY == pair.frames[1].midY)
         precondition(pair.frames[0].minX == viewport.width - pair.frames[1].maxX)
+        let rtl = CovePageLayout.facingRTL
+        let reversed = rtl.place([portrait, landscape], viewport: viewport, margin: 16, gap: 12)
+        precondition(reversed.frames[1].maxX + 12 == reversed.frames[0].minX)
+        for i in 0..<2 {
+            precondition(reversed.frames[i].size == pair.frames[i].size)
+            precondition(reversed.frames[i].minX == viewport.width - pair.frames[i].maxX)
+        }
+        precondition(rtl.pages(at: 6, count: 7) == 6..<7)
+        precondition(rtl.destination(from: 3, by: 1, count: 7) == 4)
+        precondition(rtl.destination(from: 6, by: -1, count: 7) == 4)
+        for crop in CovePageCrop.allCases {
+            let visible = crop.visibleSize(portrait)
+            let frame = crop.fullFrame(in: CGRect(origin: .zero, size: visible))
+            precondition(abs(frame.width - portrait.width) < 1e-8)
+            precondition(abs(frame.height - portrait.height) < 1e-8)
+            precondition(abs(frame.midX - visible.width / 2) < 1e-8)
+        }
         let enlarged = facing.place([portrait, landscape], viewport: .zero, margin: 16, gap: 12)
         precondition(enlarged.canvas == CGSize(width: 834, height: 532))
         let column = CovePageLayout.continuous.place([portrait, landscape], viewport: viewport, margin: 16, gap: 12)

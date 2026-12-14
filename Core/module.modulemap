@@ -1,4 +1,5 @@
 module CoveCore {
     umbrella header "CoveCore.h"
+    exclude header "src/CoveDjVuDocument.h"
     export *
 }

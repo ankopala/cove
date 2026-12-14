@@ -8,7 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		A10000000000000000000016 /* CoveAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000C /* CoveAppDelegate.swift */; };
-		A10000000000000000000017 /* CoveDocument.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* CoveDocument.mm */; settings = {COMPILER_FLAGS = "-DCOVE_BUNDLED_FONTS"; }; };
+		A100000000000000000000C8 /* CoveDjVuDocument.mm in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B8 /* CoveDjVuDocument.mm */; settings = {COMPILER_FLAGS = "-DCOVE_DJVU"; }; };
+		A10000000000000000000017 /* CoveDocument.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* CoveDocument.mm */; settings = {COMPILER_FLAGS = "-DCOVE_BUNDLED_FONTS -DCOVE_DJVU"; }; };
 		A1000000000000000000001F /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000001E /* main.swift */; };
 		A1000000000000000000002A /* CoveWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* CoveWindowController.swift */; };
 		A1000000000000000000002B /* CoveScrollView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* CoveScrollView.swift */; };
@@ -18,6 +19,7 @@
 		A1000000000000000000002F /* CovePageCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000026 /* CovePageCache.swift */; };
 		A1000000000000000000009D /* CoveReadingHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000008D /* CoveReadingHistory.swift */; };
 		A1000000000000000000009E /* CovePreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000008E /* CovePreferences.swift */; };
+		A100000000000000000000CB /* CoveAutoScroll.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000BB /* CoveAutoScroll.swift */; };
 		A100000000000000000000C1 /* CovePageLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B1 /* CovePageLayout.swift */; };
 		A100000000000000000000C2 /* CovePresentationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B2 /* CovePresentationView.swift */; };
 		A100000000000000000000C3 /* CoveAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B3 /* CoveAppearance.swift */; };
@@ -26,10 +28,13 @@
 		A10000000000000000000030 /* CoveSearchSession.mm in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000034 /* CoveSearchSession.mm */; };
 		A10000000000000000000031 /* CoveSearchBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000035 /* CoveSearchBar.swift */; };
 		A10000000000000000000032 /* CoveSearchGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000036 /* CoveSearchGeometry.swift */; };
+		A100000000000000000000CC /* CoveThumbnailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000BC /* CoveThumbnailView.swift */; };
 		A10000000000000000000038 /* CoveOutlineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000037 /* CoveOutlineView.swift */; };
 		A100000000000000000000C5 /* CoveBundledFonts.m in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B5 /* CoveBundledFonts.m */; };
 		A100000000000000000000C6 /* SourceHanSerif-Regular.ttc in Resources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B6 /* SourceHanSerif-Regular.ttc */; };
 		A100000000000000000000C7 /* LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B7 /* LICENSE.txt */; };
+		A100000000000000000000C9 /* COPYRIGHT in Resources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B9 /* COPYRIGHT */; };
+		A100000000000000000000CA /* COPYING in Resources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000BA /* COPYING */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -40,6 +45,7 @@
 		A1000000000000000000000F /* CoveCore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CoveCore.h; sourceTree = "<group>"; };
 		A10000000000000000000010 /* CoveDocument.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CoveDocument.h; sourceTree = "<group>"; };
 		A10000000000000000000011 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.module-map"; path = module.modulemap; sourceTree = "<group>"; };
+		A100000000000000000000B8 /* CoveDjVuDocument.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = CoveDjVuDocument.mm; sourceTree = "<group>"; };
 		A10000000000000000000012 /* CoveDocument.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = CoveDocument.mm; sourceTree = "<group>"; };
 		A1000000000000000000001E /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		A10000000000000000000020 /* CoveWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveWindowController.swift; sourceTree = "<group>"; };
@@ -51,6 +57,7 @@
 		A10000000000000000000026 /* CovePageCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CovePageCache.swift; sourceTree = "<group>"; };
 		A1000000000000000000008D /* CoveReadingHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveReadingHistory.swift; sourceTree = "<group>"; };
 		A1000000000000000000008E /* CovePreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CovePreferences.swift; sourceTree = "<group>"; };
+		A100000000000000000000BB /* CoveAutoScroll.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveAutoScroll.swift; sourceTree = "<group>"; };
 		A100000000000000000000B1 /* CovePageLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CovePageLayout.swift; sourceTree = "<group>"; };
 		A100000000000000000000B2 /* CovePresentationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CovePresentationView.swift; sourceTree = "<group>"; };
 		A100000000000000000000B3 /* CoveAppearance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveAppearance.swift; sourceTree = "<group>"; };
@@ -60,10 +67,13 @@
 		A10000000000000000000034 /* CoveSearchSession.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = CoveSearchSession.mm; sourceTree = "<group>"; };
 		A10000000000000000000035 /* CoveSearchBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveSearchBar.swift; sourceTree = "<group>"; };
 		A10000000000000000000036 /* CoveSearchGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveSearchGeometry.swift; sourceTree = "<group>"; };
+		A100000000000000000000BC /* CoveThumbnailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveThumbnailView.swift; sourceTree = "<group>"; };
 		A10000000000000000000037 /* CoveOutlineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveOutlineView.swift; sourceTree = "<group>"; };
 		A100000000000000000000B5 /* CoveBundledFonts.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "CoveBundledFonts.m"; sourceTree = "<group>"; };
 		A100000000000000000000B6 /* SourceHanSerif-Regular.ttc */ = {isa = PBXFileReference; lastKnownFileType = file; path = "../../third_party/mupdf/resources/fonts/han/SourceHanSerif-Regular.ttc"; sourceTree = "<group>"; };
 		A100000000000000000000B7 /* LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "../../third_party/mupdf/resources/fonts/han/LICENSE.txt"; sourceTree = "<group>"; };
+		A100000000000000000000B9 /* COPYRIGHT */ = {isa = PBXFileReference; lastKnownFileType = text; path = "../../build/djvu/djvulibre-3.5.30.1/COPYRIGHT"; sourceTree = "<group>"; };
+		A100000000000000000000BA /* COPYING */ = {isa = PBXFileReference; lastKnownFileType = text; path = "../../build/djvu/djvulibre-3.5.30.1/COPYING"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -104,6 +114,7 @@
 				A10000000000000000000026 /* CovePageCache.swift */,
 				A1000000000000000000008D /* CoveReadingHistory.swift */,
 				A1000000000000000000008E /* CovePreferences.swift */,
+				A100000000000000000000BB /* CoveAutoScroll.swift */,
 				A100000000000000000000B1 /* CovePageLayout.swift */,
 				A100000000000000000000B2 /* CovePresentationView.swift */,
 				A100000000000000000000B3 /* CoveAppearance.swift */,
@@ -112,6 +123,7 @@
 				A1000000000000000000008F /* CoveSettingsWindow.swift */,
 				A10000000000000000000035 /* CoveSearchBar.swift */,
 				A10000000000000000000036 /* CoveSearchGeometry.swift */,
+				A100000000000000000000BC /* CoveThumbnailView.swift */,
 				A10000000000000000000037 /* CoveOutlineView.swift */,
 				A10000000000000000000021 /* CoveScrollView.swift */,
 				A10000000000000000000022 /* CoveKeyHandler.swift */,
@@ -125,6 +137,8 @@
 			children = (
 				A100000000000000000000B6 /* SourceHanSerif-Regular.ttc */,
 				A100000000000000000000B7 /* LICENSE.txt */,
+				A100000000000000000000B9 /* COPYRIGHT */,
+				A100000000000000000000BA /* COPYING */,
 				A1000000000000000000000D /* Info.plist */,
 				A1000000000000000000000E /* Cove.entitlements */,
 			);
@@ -156,6 +170,7 @@
 		A10000000000000000000009 /* src */ = {
 			isa = PBXGroup;
 			children = (
+				A100000000000000000000B8 /* CoveDjVuDocument.mm */,
 				A10000000000000000000012 /* CoveDocument.mm */,
 				A10000000000000000000025 /* CoveRenderScheduler.mm */,
 				A10000000000000000000034 /* CoveSearchSession.mm */,
@@ -221,6 +236,8 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A100000000000000000000CA /* COPYING in Resources */,
+				A100000000000000000000C9 /* COPYRIGHT in Resources */,
 				A100000000000000000000C7 /* LICENSE.txt in Resources */,
 				A100000000000000000000C6 /* SourceHanSerif-Regular.ttc in Resources */,
 			);
@@ -235,6 +252,7 @@
 			files = (
 				A100000000000000000000C5 /* CoveBundledFonts.m in Sources */,
 				A10000000000000000000016 /* CoveAppDelegate.swift in Sources */,
+				A100000000000000000000C8 /* CoveDjVuDocument.mm in Sources */,
 				A10000000000000000000017 /* CoveDocument.mm in Sources */,
 				A1000000000000000000001F /* main.swift in Sources */,
 				A1000000000000000000002A /* CoveWindowController.swift in Sources */,
@@ -245,6 +263,7 @@
 				A1000000000000000000002F /* CovePageCache.swift in Sources */,
 				A1000000000000000000009D /* CoveReadingHistory.swift in Sources */,
 				A1000000000000000000009E /* CovePreferences.swift in Sources */,
+				A100000000000000000000CB /* CoveAutoScroll.swift in Sources */,
 				A100000000000000000000C1 /* CovePageLayout.swift in Sources */,
 				A100000000000000000000C2 /* CovePresentationView.swift in Sources */,
 				A100000000000000000000C3 /* CoveAppearance.swift in Sources */,
@@ -253,6 +272,7 @@
 				A10000000000000000000030 /* CoveSearchSession.mm in Sources */,
 				A10000000000000000000031 /* CoveSearchBar.swift in Sources */,
 				A10000000000000000000032 /* CoveSearchGeometry.swift in Sources */,
+				A100000000000000000000CC /* CoveThumbnailView.swift in Sources */,
 				A10000000000000000000038 /* CoveOutlineView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -301,6 +321,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(SRCROOT)/../Core/include",
+					"$(SRCROOT)/../build/djvu/djvulibre-3.5.30.1/libdjvu",
 					"$(SRCROOT)/../third_party/mupdf/include",
 				);
 				INFOPLIST_FILE = Resources/Info.plist;
@@ -308,10 +329,12 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = (
+					"$(SRCROOT)/../build/djvu",
 					"$(SRCROOT)/../build/mupdf/universal",
 				);
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
+					"-ldjvu",
 					"-lmupdf",
 					"-lmupdf-third",
 					"-lc++",
@@ -368,6 +391,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(SRCROOT)/../Core/include",
+					"$(SRCROOT)/../build/djvu/djvulibre-3.5.30.1/libdjvu",
 					"$(SRCROOT)/../third_party/mupdf/include",
 				);
 				INFOPLIST_FILE = Resources/Info.plist;
@@ -375,10 +399,12 @@
 					"@executable_path/../Frameworks",
 				);
 				LIBRARY_SEARCH_PATHS = (
+					"$(SRCROOT)/../build/djvu",
 					"$(SRCROOT)/../build/mupdf/universal",
 				);
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
+					"-ldjvu",
 					"-lmupdf",
 					"-lmupdf-third",
 					"-lc++",

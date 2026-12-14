@@ -1,8 +1,8 @@
 # Cove
 
-Cove is a fast, keyboard-driven, native macOS document reader built with AppKit and MuPDF.
+Cove is a fast, keyboard-driven, native macOS document reader built with AppKit, MuPDF and DjVuLibre.
 
-**License:** [AGPL-3.0](LICENSE). MuPDF is statically linked; Cove preserves the MuPDF/Artifex copyright and license notices.
+**License:** [AGPL-3.0](LICENSE). MuPDF is statically linked; Cove preserves the MuPDF/Artifex copyright and license notices. The app also links DjVuLibre (GPL-2.0-or-later) and bundles its COPYING and COPYRIGHT files.
 
 ## Build
 
@@ -11,6 +11,7 @@ Requirements: macOS 13 or newer, Xcode with the macOS SDK, Git, and GNU Make.
 ```sh
 git submodule update --init --depth 1 third_party/mupdf
 ./scripts/build-mupdf.sh
+./scripts/build-djvu.sh
 ./scripts/run-core-smoke.sh
 
 xcodebuild -project App/Cove.xcodeproj -scheme Cove \
@@ -24,6 +25,29 @@ Rebuild MuPDF after upgrading to P2f. FreeType decodes WOFF2 through the macOS
 Compression library using a private adapter in `scripts/freetype/`. MuPDF's separate
 Brotli encoder stays disabled. Standalone programs linking these archives must
 also link `-lcompression`.
+
+### DjVu support
+
+Run `./scripts/build-djvu.sh` once after the MuPDF build and again after
+clearing the build directory. It downloads DjVuLibre 3.5.30.1 from Debian,
+verifies the SHA-256 digest, then builds a universal static archive using
+MuPDF's existing libjpeg dependency. The Xcode target uses the headers,
+library and notices under `build/djvu`. No installed DjVu viewer is needed.
+
+Cove accepts single-page and bundled multipage .djvu and .djv files. Each
+worker feeds its own decoder the complete file, so large documents can
+increase memory use. External volumes, text search and selection, links and
+outlines are not supported for DjVu yet. The input must be smaller than
+2 GiB. Each rendered bitmap is limited to 64 million pixels and 32,768
+pixels per side.
+
+Run the regression against the built app. It uses the pinned distribution's
+samples to check single pages, bundles, scale, clockwise rotation, concurrent
+rendering and malformed files.
+
+```sh
+python3 Tests/CoreTests/djvu_smoke.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+```
 
 ### Shared CJK font
 
@@ -118,6 +142,23 @@ Reading positions and session restoration are independent and enabled by
 default. Disabling either stops reads and writes for that history without
 erasing existing files. Restore Defaults resets all preferences.
 
+**File → Open Recent** uses the macOS recent document list. Explicitly
+opening a file brings an existing tab forward or opens a new one. Files
+with identical names show their parent folders. Session restoration does
+not reorder this list. Clear Menu clears recent files only.
+
+Press **⌘D** to add or remove a bookmark on the current page. A star beside
+the page number marks a bookmarked page. The **Bookmarks** menu lists the
+current document's bookmarks in page order. Select one to restore the saved
+scroll position, zoom, rotation, layout and margin crop. Choose **Rename
+Bookmark…** on a bookmarked page to label it. An empty name resets the label
+to the page number.
+
+Bookmarks are saved separately in `~/Library/Application Support/Cove/bookmarks.json`
+even when automatic position saving is disabled. Each file path has one
+bookmark per page. Moving a file changes its key. Pages beyond the current
+document length are hidden. A damaged bookmark file is left untouched.
+
 Appearance follows macOS by default and can be set to Light or Dark. Night
 Reading is independent. It darkens the page and canvas, lightens text and
 also changes images and comics. Search and selection overlays stay unfiltered.
@@ -127,11 +168,46 @@ The status bar shows layout, page or spread, total pages and zoom. Hiding it
 moves the page and zoom information to the window title. The View menu and
 Settings control Night Reading and the status bar across all tabs.
 
-Use View to switch the current tab between Continuous, Single Page and Two Pages.
+Use View to choose Continuous, Single Page, Two Pages or Two Pages (RTL).
+In RTL spreads the lower-numbered page appears on the right. Page numbers,
+search order and next/previous commands retain document order.
 Default Layout in Settings applies when no saved layout exists. With reading
 history enabled, Cove restores the layout along with the position and zoom.
 Two Pages pairs 1–2, 3–4 and so on, centering an unpaired last page. Page keys
 advance a spread. Space and the scroll wheel turn pages at the vertical edge.
+
+**View → Crop Margins** hides 5%, 10% or 15% from each edge of every page
+in the current tab. Off restores the whole page. Changing this setting
+refits the width in continuous mode or the page/spread in paged modes.
+Reading history remembers the setting per file. This is a fixed trim, so it
+can hide content. Search still covers the entire page and marks a clipped
+result as Cropped. Turn cropping off to read the full match. The source
+file, presentations and printed pages keep their original margins.
+
+Choose **View → Page Thumbnails** (⌘Shift+T) to open or close the left
+sidebar. Select a page to jump to it. The selection follows the reader as
+the current page changes. Thumbnails and the table of contents share the
+same space. Switching panels preserves the current zoom and reading position
+within the available scroll range.
+
+Previews show the complete rotated source page in its original colors,
+including margins hidden by the reader. Each open thumbnail sidebar uses
+one separate render worker and an 8 MiB bitmap cache. It requests visible
+rows and one neighbor on either side. Closing it releases these resources
+after any active render completes.
+
+Choose **View → Start Auto Scroll** or press A with the reader focused.
+Use **View → Auto Scroll Speed** to select 15, 30, 60, 90 or 120 points per
+second. The default is 30. Each tab keeps its speed until closed. During
+playback, [ and ] change speed. The status bar or window title shows the
+active rate. Space and Escape stop scrolling before their usual actions.
+
+Continuous mode stops at the end. Single and paired layouts wait at the
+bottom for one viewport's reading time before advancing a page or spread.
+For example, a 600-point viewport at 30 pt/s waits 20 seconds. While visible
+bitmaps load, motion pauses for up to 15 seconds and then stops. Clicking,
+manual scrolling, resizing or leaving the active window stops playback.
+Restart explicitly to continue from the current position.
 
 Presentation shows one page at a time on a black background on the current
 screen. Use the arrow keys, Space / Shift+Space, n / p, or left / right click.
@@ -141,7 +217,7 @@ Choose **File → Print…** (⌘P) to preview, choose a page range, paper size
 and orientation, or use the system PDF menu. Each source page is centered
 and fitted to the printable area with the reader's rotation. Spreads, screen
 zoom, night colors, selection and search overlays do not affect the output.
-MuPDF rasterizes each requested page at up to 300 dpi with a 16 megapixel
+The document decoder rasterizes each requested page at up to 300 dpi with a 16 megapixel
 target limit and an 8192 pixel long-edge limit. A saved print PDF contains
 page images, so the original text layer and links are not preserved.
 
@@ -150,10 +226,13 @@ page images, so the original text layer and links are not preserved.
 | ⌘, | Open Settings |
 | ⌘Shift+N | Toggle Night Reading |
 | ⌘/ | Toggle the status bar |
-| ⌘1 / ⌘2 / ⌘3 | Continuous / single page / two pages |
+| ⌘1 / ⌘2 / ⌘3 / ⌘4 | Continuous / single page / two pages / two pages (RTL) |
 | ⌘Shift+P | Start presentation |
 | ⌘P | Print the active document |
 | Space / Shift+Space | Next / previous screen |
+| A or ⌘Shift+A | Start or stop auto scroll |
+| [ / ] | Slow down / speed up during auto scroll |
+| Space or Escape | Stop auto scroll when active |
 | j / k or ↓ / ↑ | Scroll down / up |
 | n / p or PgDn / PgUp | Next / previous page |
 | g / G or Home / End | First / last page |
@@ -162,7 +241,9 @@ page images, so the original text layer and links are not preserved.
 | ⌘= or ⌘+ / ⌘- / ⌘0 | Zoom in / out / actual size |
 | ⌘9 / ⌘8 | Fit width / fit page |
 | ⌘Shift+← / ⌘Shift+→ | Rotate left / right, preserving the current page |
+| ⌘D | Add / remove the current page bookmark |
 | ⌘Shift+D | Show / hide table of contents |
+| ⌘Shift+T | Show / hide page thumbnails |
 | ⌘C / ⌘A | Copy selection / select current page |
 | ⌘F | Show search; type to search after a short delay |
 | Return in search | Search, or jump to the next result |
@@ -192,6 +273,9 @@ focus to the page and compare Space (one screen) with Page Down (one page).
 ```sh
 swiftc App/Sources/CoveKeyHandler.swift Tests/CoreTests/KeyboardTests.swift -o build/keyboard-tests
 build/keyboard-tests
+swiftc App/Sources/CovePageLayout.swift App/Sources/CoveAutoScroll.swift \
+  Tests/CoreTests/AutoScrollTests.swift -o build/auto-scroll-tests
+build/auto-scroll-tests
 swiftc App/Sources/CovePageLayout.swift Tests/CoreTests/LayoutTests.swift -o build/layout-tests
 build/layout-tests
 swiftc App/Sources/CovePageLayout.swift App/Sources/CovePageCache.swift App/Sources/CovePreferences.swift \
@@ -326,9 +410,15 @@ external test URL.
 
 `Tests/fixtures/make_fixture.py` regenerates the small PDF fixture. Do not add large test documents to Git.
 
+The page view smoke script also exercises thumbnail generation on a
+1,000-page PDF, including rapid jumps, rotation, cache reuse and shutdown.
+The desktop layout test checks page selection in both directions and
+switching between the two sidebar panels.
+
 Test reading history without a window, then check close/reopen in a logged-in
-macOS desktop session using the 100-page fixture generated above. These tests
-use temporary history files. The tabs test also needs the navigation fixture.
+macOS desktop session using the 100-page fixture generated above. The position test
+also creates, restores and removes a bookmark. These tests use temporary
+history files and skip macOS recent document updates. The tabs test also needs the navigation fixture.
 
 ```sh
 swiftc App/Sources/CovePageLayout.swift App/Sources/CovePageCache.swift App/Sources/CoveReadingHistory.swift \

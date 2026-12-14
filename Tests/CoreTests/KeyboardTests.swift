@@ -5,18 +5,25 @@ enum KeyboardTests {
     static func main() {
         func action(_ key: String, _ flags: NSEvent.ModifierFlags = [], code: UInt16 = 0,
                     reading: Bool = true, tabs: Bool = false, search: Bool = false,
-                    full: Bool = false) -> CoveKeyHandler.Action? {
+                    full: Bool = false, scrolling: Bool = false) -> CoveKeyHandler.Action? {
             CoveKeyHandler.action(keyCode: code, characters: key, flags: flags,
                                   reading: reading, hasTabs: tabs,
-                                  searchVisible: search, fullScreen: full)
+                                  searchVisible: search, fullScreen: full, scrolling: scrolling)
         }
 
-        for key in ["j", "k", "n", "p", "g", "G", " "] {
+        for key in ["a", "[", "]", "j", "k", "n", "p", "g", "G", " "] {
             precondition(action(key, reading: false) == nil)
             for flags: NSEvent.ModifierFlags in [.control, .option, .command, [.command, .shift]] {
                 precondition(action(key, flags) == nil)
             }
         }
+        precondition(action("a") == .toggleScroll)
+        precondition(action(" ", scrolling: true) == .stopScroll)
+        precondition(action("", code: 53, search: true, full: true, scrolling: true) == .stopScroll)
+        precondition(action("[", scrolling: true) == .adjustScroll(-1))
+        precondition(action("]", scrolling: true) == .adjustScroll(1))
+        precondition(action("[") == nil && action("]") == nil)
+        precondition(action("]", reading: false, scrolling: true) == nil)
         precondition(action(" ") == .screen(1))
         precondition(action(" ", .shift) == .screen(-1))
         precondition(action("g") == .first && action("G", .shift) == .last)
