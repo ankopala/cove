@@ -40,11 +40,13 @@ fi
 
 mkdir -p "$BUILD_DIR"
 # Compile patched translation units from the build tree, leaving the submodule clean.
-prepare_html_source() {
+prepare_source() {
+  local directory="$1"
+  shift
   local source="$1" diff="$2" extra
   shift 2
   local output="$BUILD_DIR/$source"
-  patch -s -F 0 -o "$output.tmp" "$MUPDF_DIR/source/html/$source" < "$ROOT_DIR/scripts/mupdf/$diff"
+  patch -s -F 0 -o "$output.tmp" "$MUPDF_DIR/source/$directory/$source" < "$ROOT_DIR/scripts/mupdf/$diff"
   for extra in "$@"; do
     cat "$ROOT_DIR/scripts/mupdf/$extra" >> "$output.tmp"
   done
@@ -55,14 +57,17 @@ prepare_html_source() {
   fi
 }
 
-prepare_html_source epub-doc.c epub-navigation.patch epub-anchor.inc epub-search.inc epub-vertical.inc
-prepare_html_source html-imp.h ruby-flow.patch
-prepare_html_source html-layout.c ruby-layout.patch
-prepare_html_source html-outline.c vertical-target.patch
-prepare_html_source html-parse.c chinese-line-breaks.patch
-prepare_html_source html-font.c font-family.patch
-prepare_html_source css-apply.c font-sources.patch
-prepare_html_source css-parse.c writing-mode.patch
+prepare_source cbz mucbz.c mucbz.patch
+prepare_source cbz muimg.c muimg.patch
+prepare_source fitz image.c image.patch
+prepare_source html epub-doc.c epub-navigation.patch epub-anchor.inc epub-search.inc epub-vertical.inc
+prepare_source html html-imp.h ruby-flow.patch
+prepare_source html html-layout.c ruby-layout.patch
+prepare_source html html-outline.c vertical-target.patch
+prepare_source html html-parse.c chinese-line-breaks.patch
+prepare_source html html-font.c font-family.patch
+prepare_source html css-apply.c font-sources.patch
+prepare_source html css-parse.c writing-mode.patch
 
 for ARCH in arm64 x86_64; do
   ARCH_DIR="$BUILD_DIR/woff2/$ARCH"

@@ -1,0 +1,62 @@
+--- fitz/image.c
++++ fitz/image.c
+@@ -29,6 +29,7 @@
+ #include <string.h>
+ #include <math.h>
+ #include <assert.h>
++#include "webp.inc"
+ 
+ /* TODO: here or public? */
+ static int
+@@ -821,6 +822,9 @@
+ 	/* First check for ones that we can't decode using streams */
+ 	switch (image->buffer->params.type)
+ 	{
++	case COVE_IMAGE_WEBP:
++		tile = cove_load_webp(ctx, image->buffer->buffer->data, image->buffer->buffer->len);
++		break;
+ 	case FZ_IMAGE_PNG:
+ 		tile = fz_load_png(ctx, image->buffer->buffer->data, image->buffer->buffer->len);
+ 		break;
+@@ -1429,6 +1433,7 @@
+ 	case FZ_IMAGE_JPEG: return "jpeg";
+ 	case FZ_IMAGE_JPX: return "jpx";
+ 	case FZ_IMAGE_JXR: return "jxr";
++	case COVE_IMAGE_WEBP: return "webp";
+ 	case FZ_IMAGE_PNG: return "png";
+ 	case FZ_IMAGE_PNM: return "pnm";
+ 	case FZ_IMAGE_TIFF: return "tiff";
+@@ -1451,6 +1456,7 @@
+ 	if (!strcmp(type, "jpeg")) return FZ_IMAGE_JPEG;
+ 	if (!strcmp(type, "jpx")) return FZ_IMAGE_JPX;
+ 	if (!strcmp(type, "jxr")) return FZ_IMAGE_JXR;
++	if (!strcmp(type, "webp")) return COVE_IMAGE_WEBP;
+ 	if (!strcmp(type, "png")) return FZ_IMAGE_PNG;
+ 	if (!strcmp(type, "pnm")) return FZ_IMAGE_PNM;
+ 	if (!strcmp(type, "tiff")) return FZ_IMAGE_TIFF;
+@@ -1511,6 +1517,8 @@
+ 		fz_throw(ctx, FZ_ERROR_FORMAT, "unknown image file format");
+ 
+ 	type = fz_recognize_image_format(ctx, buf);
++	if (len >= 12 && !memcmp(buf, "RIFF", 4) && !memcmp(buf + 8, "WEBP", 4))
++		type = COVE_IMAGE_WEBP;
+ 	bpc = 8;
+ 	switch (type)
+ 	{
+@@ -1523,6 +1531,16 @@
+ 	case FZ_IMAGE_JPEG:
+ 		fz_load_jpeg_info(ctx, buf, len, &w, &h, &xres, &yres, &cspace, &orientation);
+ 		break;
++	case COVE_IMAGE_WEBP:
++	{
++		CGImageRef frame = cove_webp_frame(ctx, buf, len);
++		w = (int)CGImageGetWidth(frame);
++		h = (int)CGImageGetHeight(frame);
++		CGImageRelease(frame);
++		xres = yres = 96;
++		cspace = fz_keep_colorspace(ctx, fz_device_rgb(ctx));
++		break;
++	}
+ 	case FZ_IMAGE_PNG:
+ 		fz_load_png_info(ctx, buf, len, &w, &h, &xres, &yres, &cspace);
+ 		break;

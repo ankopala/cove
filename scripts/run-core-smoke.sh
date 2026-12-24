@@ -26,7 +26,7 @@ xcrun clang \
   "$ROOT_DIR/Tests/CoreTests/cove_render_smoke.c" \
   "$LIB_DIR/libmupdf.a" \
   "$LIB_DIR/libmupdf-third.a" \
-  -lc++ -lcompression \
+  -lc++ -lcompression -framework ImageIO -framework CoreGraphics -framework CoreFoundation \
   -lm \
   -o "$SMOKE_DIR/cove-render-smoke"
 

@@ -47,5 +47,5 @@ done
 xcrun swiftc -O -module-cache-path build/smoke/PageViewModules \
   -I Core -Xcc -fmodule-map-file=Core/module.modulemap \
   App/Sources/Cove*.swift Tests/CoreTests/PageViewTests.swift "${objects[@]}" \
-  -Lbuild/mupdf/universal -lmupdf -lmupdf-third -lc++ -lcompression -o build/smoke/page-view-tests
+  -Lbuild/mupdf/universal -lmupdf -lmupdf-third -lc++ -lcompression -framework ImageIO -framework CoreGraphics -framework CoreFoundation -o build/smoke/page-view-tests
 build/smoke/page-view-tests build/smoke/thumbnail-pages.pdf build/smoke/reflow.epub build/smoke/typography.epub

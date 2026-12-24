@@ -1,5 +1,7 @@
 """Exercise Cove's document paths without starting an AppKit session."""
 import argparse
+import base64
+import json
 from pathlib import Path
 import re
 import struct
@@ -45,6 +47,29 @@ def epub(path, body, font):
               <head><title>Cove</title>{style}</head><body>{content}</body></html>""")
 
 
+def check_webp_memory(cove, root):
+    # Lossless opaque 720 x 8000 sRGB strip. Both runs fill the page cache.
+    strip = base64.b64decode(
+        "UklGRhQBAABXRUJQVlA4TAgBAAAvz8LPBwdQuML0t/8BAEX6/58i+p/63//+97///e9///vf//73"
+        "v//973//+9///ve///3vf//73//+97///e9///vf//73v//973//+9///ve///3vf//73//+97//"
+        "/e9///vf//73v//973//+9///ve///3vf//73//+97///e9///vf//73v//973//+9///ve///3v"
+        "f//73//+97///e9///vf//73v//973//+9///ve///3vf//73//+97///e9///vf//73v//973//"
+        "+9///ve///3vf//73//+97///e9///vf//73v//973//+9///ve///3vf//73//+97///e//lgA="
+    )
+    peaks = []
+    for count in (12, 36):
+        comic = root / f"strips-{count}.cbz"
+        with ZipFile(comic, "w") as archive:
+            for index in range(count):
+                archive.writestr(f"{index}.webp", strip)
+        metrics = json.loads(subprocess.check_output([cove, "--benchmark-core", comic]))
+        assert metrics["pages"] == count and metrics["cache_bytes"] > 0, metrics
+        peaks.append(metrics["peak_rss_bytes"] / (1024 * 1024))
+    print(f"WebP peak RSS (12 vs 36 pages): {peaks[0]:.1f} vs {peaks[1]:.1f} MiB")
+    # Allow allocator variation while catching a retained bitmap per extra page.
+    assert peaks[1] - peaks[0] < 128, "WebP memory grew with the page count"
+
+
 def test(cove, root, font):
     def run(*args):
         return subprocess.check_output([cove, *args], text=True)
@@ -61,6 +86,25 @@ def test(cove, root, font):
     assert width == height, "Expected natural page ordering"
     run("--scheduler-smoke-test", comic)
     print(info.strip())
+
+    # Lossless 40 x 80 WebP, red upper half and blue lower half.
+    webp = root / "sample.webp"
+    webp.write_bytes(base64.b64decode(
+        "UklGRiYAAABXRUJQVlA4TBoAAAAvJ8ATAA8Q87//8x8OxIJJ/tIh7I3of86IAQ=="))
+    run("--core-render-test", webp, root / "standalone.png")
+    for mixed in (False, True):
+        comic = root / ("mixed.cbz" if mixed else "webp.cbz")
+        with ZipFile(comic, "w") as archive:
+            archive.writestr("ComicInfo.xml", "<ComicInfo/>")
+            archive.writestr("10.png" if mixed else "10.webp", png(100) if mixed else webp.read_bytes())
+            archive.write(webp, "2.WEBP")
+        info = run("--core-smoke-test", comic)
+        assert "2 page(s)" in info, info
+        output = root / "webp.png"
+        run("--core-render-test", comic, output)
+        assert struct.unpack(">II", output.read_bytes()[16:24]) == (30, 60), info
+        run("--scheduler-smoke-test", comic)
+        print(info.strip())
 
     body = "<p>Cove reading test with multiple pages.</p>" * 80
     fiction = root / "中文.fb2"
@@ -90,6 +134,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("cove", type=Path)
     parser.add_argument("--font", type=Path, help="Distinctive Latin WOFF2 font for optional rendering check")
+    parser.add_argument("--webp-memory", action="store_true", help="Compare peak RSS for 12 and 36 long WebP pages")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         test(options.cove.resolve(), Path(directory), options.font)
+        if options.webp_memory:
+            check_webp_memory(options.cove.resolve(), Path(directory))

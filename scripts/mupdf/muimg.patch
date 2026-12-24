@@ -1,0 +1,18 @@
+--- cbz/muimg.c
++++ cbz/muimg.c
+@@ -288,6 +288,7 @@
+ 	"tif",
+ 	"tiff",
+ 	"wdp",
++	"webp",
+ 	NULL
+ };
+ 
+@@ -302,6 +303,7 @@
+ 	"image/pjpeg",
+ 	"image/png",
+ 	"image/tiff",
++	"image/webp",
+ 	"image/vnd.ms-photo",
+ 	"image/vnd.adobe.photoshop",
+ 	"image/x-jb2",

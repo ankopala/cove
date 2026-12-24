@@ -147,6 +147,10 @@ P2f adds CBZ comics, EPUB and FictionBook (.fb2) to the open panel and Finder
 document declarations alongside PDF, XPS/OXPS and images. EPUB and FB2 open
 at A5 with 11 pt base type. FB2 keeps its A5 pagination.
 
+Cove uses macOS ImageIO to decode WebP images, both standalone and inside
+CBZ archives. WebP pages follow the same natural filename order as JPEG and
+PNG pages. Animated WebP images display their first frame.
+
 Use **View → EPUB Page Size** to choose how an EPUB is paginated.
 
 - **Adaptive Width** (default) fits the reading area horizontally and keeps
@@ -719,6 +723,8 @@ Chinese search and rotated highlights using temporary fixtures. Optionally add
 
 ```sh
 python3 Tests/CoreTests/format_smoke.py "$COVE"
+# Also compare peak memory for 12 and 36 long WebP pages in fresh processes.
+python3 Tests/CoreTests/format_smoke.py "$COVE" --webp-memory
 ```
 
 ## Current limits

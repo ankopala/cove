@@ -1,0 +1,10 @@
+--- cbz/mucbz.c
++++ cbz/mucbz.c
+@@ -49,6 +49,7 @@
+ 	".tif",
+ 	".tiff",
+ 	".wdp",
++	".webp",
+ 	NULL
+ };
+ 

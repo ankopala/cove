@@ -10,6 +10,6 @@ xcrun clang++ -std=c++17 -fobjc-arc -O2 -ICore/include -Ithird_party/mupdf/inclu
 xcrun swiftc -O -module-cache-path build/smoke/PrintModules \
   -I Core -Xcc -fmodule-map-file=Core/module.modulemap \
   App/Sources/CovePrintView.swift Tests/CoreTests/PrintTests.swift build/smoke/print-document.o \
-  -Lbuild/mupdf/universal -lmupdf -lmupdf-third -lc++ -lcompression -o build/smoke/print-tests
+  -Lbuild/mupdf/universal -lmupdf -lmupdf-third -lc++ -lcompression -framework ImageIO -framework CoreGraphics -framework CoreFoundation -o build/smoke/print-tests
 
 build/smoke/print-tests build/smoke/print-source.pdf

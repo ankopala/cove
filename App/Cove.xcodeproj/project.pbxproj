@@ -356,6 +356,12 @@
 					"-lmupdf-third",
 					"-lc++",
 					"-lcompression",
+					"-framework",
+					ImageIO,
+					"-framework",
+					CoreGraphics,
+					"-framework",
+					CoreFoundation,
 				);
 				OTHER_SWIFT_FLAGS = (
 					"-Xcc",
@@ -427,6 +433,12 @@
 					"-lmupdf-third",
 					"-lc++",
 					"-lcompression",
+					"-framework",
+					ImageIO,
+					"-framework",
+					CoreGraphics,
+					"-framework",
+					CoreFoundation,
 				);
 				OTHER_SWIFT_FLAGS = (
 					"-Xcc",
