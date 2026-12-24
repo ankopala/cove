@@ -12,6 +12,7 @@
 
 @implementation CoveSearchSession {
     NSURL *_documentURL;
+    CoveReflowLayout _reflowLayout;
     NSCondition *_condition;
     CoveSearchTask *_pendingTask;
     NSUInteger _generation;
@@ -20,11 +21,18 @@
 
 - (instancetype)initWithDocumentURL:(NSURL *)url
 {
+    return [self initWithDocumentURL:url reflowLayout:CoveDefaultReflowLayout];
+}
+
+- (instancetype)initWithDocumentURL:(NSURL *)url
+                       reflowLayout:(CoveReflowLayout)layout
+{
     self = [super init];
     if (self == nil) {
         return nil;
     }
     _documentURL = [url copy];
+    _reflowLayout = layout;
     _condition = [[NSCondition alloc] init];
     _generation = 0;
     _stopped = NO;
@@ -94,6 +102,7 @@
     @autoreleasepool {
         NSError *documentError = nil;
         CoveDocument *document = [[CoveDocument alloc] initWithContentsOfURL:_documentURL
+                                                                reflowLayout:_reflowLayout
                                                                        error:&documentError];
         NSInteger pageCount = document.pageCount;
 

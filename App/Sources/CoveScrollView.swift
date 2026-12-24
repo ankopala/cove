@@ -340,6 +340,15 @@ final class CoveDocumentView: NSView {
     override var isFlipped: Bool { true }
 
     func configure(basePageSizes: [CGSize]) {
+        // Identical page indices may now refer to different text. Detach old
+        // drag callbacks too, in case the mouse is still down during reflow.
+        for view in mounted.values {
+            view.selectionHandler = nil
+            view.linkHandler = nil
+            view.linkProvider = nil
+        }
+        mount([], contentsScale: 1)
+        index = CovePageIndex()
         self.basePageSizes = basePageSizes
     }
 
@@ -431,11 +440,9 @@ final class CoveDocumentView: NSView {
 final class CoveScrollView: NSScrollView {
     override var acceptsFirstResponder: Bool { true }
     let readingView = CoveDocumentView(frame: .zero)
-    var magnificationBeganHandler: (() -> Void)?
-    var magnificationEndedHandler: ((NSEvent) -> Void)?
+    var pinchHandler: ((NSEvent.Phase, CGFloat, CGPoint) -> Void)?
     var copyHandler: (() -> Void)?
     var selectAllHandler: (() -> Void)?
-    private var isMagnifyingGesture = false
 
     @objc func copy(_ sender: Any?) {
         copyHandler?()
@@ -453,9 +460,8 @@ final class CoveScrollView: NSScrollView {
         autohidesScrollers = true
         drawsBackground = true
         backgroundColor = .underPageBackgroundColor
-        allowsMagnification = true
-        minMagnification = 0.1
-        maxMagnification = 8
+        // The reader owns the display scale, including during a pinch.
+        allowsMagnification = false
         contentView.postsBoundsChangedNotifications = true
         contentView.postsFrameChangedNotifications = true
     }
@@ -484,18 +490,8 @@ final class CoveScrollView: NSScrollView {
     }
 
     override func magnify(with event: NSEvent) {
-        if !isMagnifyingGesture {
-            isMagnifyingGesture = true
-            magnificationBeganHandler?()
-        }
-        // AppKit provides continuous, gesture-centered bitmap magnification.
-        // Cove commits a sharper MuPDF render only at the gesture end phase.
-        super.magnify(with: event)
-
-        if event.phase.contains(.ended) || event.phase.contains(.cancelled) {
-            magnificationEndedHandler?(event)
-            isMagnifyingGesture = false
-        }
+        let point = contentView.convert(event.locationInWindow, from: nil)
+        pinchHandler?(event.phase, event.magnification, point)
     }
 }
 

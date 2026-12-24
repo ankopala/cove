@@ -1,0 +1,11 @@
+--- a/source/html/html-font.c
++++ b/source/html/html-font.c
+@@ -96,7 +96,7 @@
+ 
+ 	for (custom = set->custom; custom; custom = custom->next)
+ 	{
+-		if (!strcmp(family, custom->family))
++		if (!fz_strcasecmp(family, custom->family))
+ 		{
+ 			int score =
+ 				1 * (is_bold == custom->is_bold) +

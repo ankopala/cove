@@ -1,5 +1,5 @@
 #import <Foundation/Foundation.h>
-#import <CoreGraphics/CoreGraphics.h>
+#import "CoveDocument.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -13,7 +13,10 @@ typedef void (^CoveRenderCompletion)(NSInteger pageIndex,
 @property (nonatomic, readonly) NSUInteger currentGeneration;
 
 - (instancetype)initWithDocumentURL:(NSURL *)url
-                        workerCount:(NSUInteger)workerCount NS_DESIGNATED_INITIALIZER;
+                        workerCount:(NSUInteger)workerCount;
+- (instancetype)initWithDocumentURL:(NSURL *)url
+                        workerCount:(NSUInteger)workerCount
+                       reflowLayout:(CoveReflowLayout)layout NS_DESIGNATED_INITIALIZER;
 
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;

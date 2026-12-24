@@ -6,3 +6,5 @@ xcuserdata/
 *.xcscmblueprint
 .swiftpm/
 .workbuddy/
+# Local artwork drafts. The shipping icons live in Assets.xcassets.
+/generated_images/exec-*.png

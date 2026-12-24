@@ -26,7 +26,7 @@ if [[ ! -f "$MUPDF_DIR/Makefile" ]]; then
   exit 1
 fi
 
-for tool in xcrun make git lipo; do
+for tool in xcrun make git lipo patch; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Required tool not found: $tool" >&2
     exit 1
@@ -39,6 +39,30 @@ if [[ "${COVE_SKIP_SUBMODULE_UPDATE:-0}" != "1" ]]; then
 fi
 
 mkdir -p "$BUILD_DIR"
+# Compile patched translation units from the build tree, leaving the submodule clean.
+prepare_html_source() {
+  local source="$1" diff="$2" extra
+  shift 2
+  local output="$BUILD_DIR/$source"
+  patch -s -F 0 -o "$output.tmp" "$MUPDF_DIR/source/html/$source" < "$ROOT_DIR/scripts/mupdf/$diff"
+  for extra in "$@"; do
+    cat "$ROOT_DIR/scripts/mupdf/$extra" >> "$output.tmp"
+  done
+  if cmp -s "$output.tmp" "$output"; then
+    rm "$output.tmp"
+  else
+    mv "$output.tmp" "$output"
+  fi
+}
+
+prepare_html_source epub-doc.c epub-navigation.patch epub-anchor.inc epub-search.inc epub-vertical.inc
+prepare_html_source html-imp.h ruby-flow.patch
+prepare_html_source html-layout.c ruby-layout.patch
+prepare_html_source html-outline.c vertical-target.patch
+prepare_html_source html-parse.c chinese-line-breaks.patch
+prepare_html_source html-font.c font-family.patch
+prepare_html_source css-apply.c font-sources.patch
+prepare_html_source css-parse.c writing-mode.patch
 
 for ARCH in arm64 x86_64; do
   ARCH_DIR="$BUILD_DIR/woff2/$ARCH"
@@ -48,7 +72,7 @@ for ARCH in arm64 x86_64; do
   mkdir -p "$ARCH_DIR"
 
   FREETYPE_BUILD_CFLAGS="-DFT_CONFIG_OPTION_USE_BROTLI -I$ROOT_DIR/scripts/freetype" \
-  make -C "$MUPDF_DIR" -j"$JOBS" \
+  make -C "$MUPDF_DIR" -f Makefile -f "$ROOT_DIR/scripts/mupdf/epub.mk" -j"$JOBS" \
     OS=Darwin \
     build=release \
     shared=no \

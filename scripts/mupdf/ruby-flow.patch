@@ -1,0 +1,88 @@
+--- a/source/html/html-imp.h
++++ b/source/html/html-imp.h
+@@ -197,6 +197,9 @@
+ 	PRO_WIDOWS,
+ 	PRO_WIDTH,
+ 	PRO_WORD_SPACING,
++	PRO_WRITING_MODE,
++	PRO_TEXT_COMBINE_UPRIGHT,
++	PRO_RUBY_POSITION,
+ 
+ 	/* Number of real properties. */
+ 	NUM_PROPERTIES,
+@@ -292,6 +295,7 @@
+ 	fz_css_number inset[4];
+ 	fz_css_number border_spacing;
+ 	fz_css_number text_indent;
++	fz_css_number letter_spacing;
+ 	fz_css_number text_stroke_width;
+ 	fz_css_number line_height;
+ 	fz_css_number leading;
+@@ -353,7 +357,14 @@
+ 	char *title;
+ 	char *author;
+ 	char *subject;
++	int vertical; /* 1: vertical-rl, -1: vertical-lr, 0: horizontal */
++	int has_vertical_label;
+ } fz_html_metadata;
++
++/* Private hint on Cove's text extraction device only. */
++enum { COVE_LOGICAL_TEXT = 1 << 28 };
++enum { COVE_LABEL_RESET = 1, COVE_LABEL_HORIZONTAL = -2, COVE_LABEL_RL = -3, COVE_LABEL_LR = -4, COVE_LABEL_WRAPPED = -5,
++	COVE_COLUMNS_RL = -6, COVE_COLUMNS_LR = -7 };
+ 
+ struct fz_html_s
+ {
+@@ -488,6 +499,8 @@
+ 
+ 	// to indicate when an inline formatting context has been finished (when interrupted by a block level block)
+ 	unsigned int stop : 1;
++	signed int label_mode : 4; /* 0 inherits, 1 resets, negative values select a label */
++	unsigned int vertical_page : 1; /* EPUB root only */
+ 
+ 	fz_html_box *up, *down, *next;
+ 
+@@ -543,6 +556,23 @@
+ 	FLOW_ANCHOR = 6
+ };
+ 
++enum { COVE_LABEL_SHORT = 6, COVE_LABEL_LIMIT = 12 };
++typedef struct
++{
++	int rows, columns, count;
++	int start[COVE_LABEL_LIMIT + 1];
++} cove_label_grid;
++
++int cove_vertical_form(int c);
++int cove_label_rune(int c);
++int cove_ascii_word_char(int c);
++int cove_break_class(int c, int previous, const char *next);
++int cove_break_allowed(int before, int after);
++int cove_column_stop(const int *classes, int count, int rows);
++int cove_label_cell(const char **text, int *base, int *mark);
++cove_label_grid cove_measure_label(fz_html_flow *node);
++float cove_horizontal_text(fz_context *ctx, fz_html_flow *node, fz_text *text, fz_matrix matrix, int logical);
++
+ struct fz_html_flow_s
+ {
+ 	/* What type of node */
+@@ -566,8 +596,19 @@
+ 	/* The script detected by the bidi code. */
+ 	unsigned int script : 8;
+ 
++	/* A second, NUL-terminated reading follows the word in content.text. */
++	unsigned int has_ruby : 1;
++	unsigned int ruby_after : 1; /* After the baseline in logical layout space. */
++	unsigned int combined : 1; /* Atomic inline label or combined cell. */
++	signed int vertical_label : 2; /* 1: right first, -1: left first */
++	unsigned int vertical_mark : 1; /* Keep the original punctuation for extraction. */
++	unsigned int label_break : 1; /* Explicit break after this local row. */
++	unsigned int label_fonts : 1; /* Per-cell font pointers follow the NUL. */
++	unsigned int horizontal_run : 1; /* Preserve natural horizontal width. */
++
+ 	/* Whether the markup specifies a given language. */
+ 	unsigned short markup_lang;
++	short column_shift; /* Right-first visual offset in cells. */
+ 
+ 	float x, y, w, h;
+ 	fz_html_box *box; /* for style and em */

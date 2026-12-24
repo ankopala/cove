@@ -11,9 +11,9 @@ final class CoveThumbnailRenderer {
     private(set) var rotation = 0
     var onImage: ((Int, CGImage) -> Void)?
 
-    init(url: URL, sizes: [CGSize]) {
+    init(url: URL, sizes: [CGSize], reflowLayout: CoveReflowLayout) {
         self.sizes = sizes
-        scheduler = CoveRenderScheduler(documentURL: url, workerCount: 1)
+        scheduler = CoveRenderScheduler(documentURL: url, workerCount: 1, reflowLayout: reflowLayout)
     }
 
     deinit { scheduler.invalidate() }
@@ -91,9 +91,9 @@ final class CoveThumbnailView: NSScrollView, NSTableViewDataSource, NSTableViewD
     private var syncing = false
     var onSelect: ((Int) -> Void)?
 
-    init(url: URL, sizes: [CGSize]) {
+    init(url: URL, sizes: [CGSize], reflowLayout: CoveReflowLayout) {
         count = sizes.count
-        renderer = CoveThumbnailRenderer(url: url, sizes: sizes)
+        renderer = CoveThumbnailRenderer(url: url, sizes: sizes, reflowLayout: reflowLayout)
         super.init(frame: .zero)
         hasVerticalScroller = true
         autohidesScrollers = true

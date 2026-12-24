@@ -1,0 +1,574 @@
+--- a/source/html/html-layout.c
++++ b/source/html/html-layout.c
+@@ -198,7 +198,54 @@
+ 	{ HB_TAG('s','m','c','p'), 1, 0, (unsigned int)-1 }
+ };
+ 
+-static int walk_string(string_walker *walker)
++static float column_spacing(fz_html_flow *node)
++{
++	fz_html_box *box;
++	float em;
++	fz_css_number spacing;
++	if (node->type != FLOW_WORD)
++		return 0;
++	box = node->box;
++	spacing = box->style->letter_spacing;
++	em = box->s.layout.em;
++	if (!spacing.value || em <= 0)
++		return 0;
++	while (box->up)
++		box = box->up;
++	if (!box->vertical_page)
++		return 0;
++	return fz_clamp(fz_from_css_number(spacing, em, em, 0), -0.5f * em, 4 * em);
++}
++
++/* A soft break or an anchor between two words has no visible width.
++ * Delay the gap until the following word so a column never ends in one. */
++static float take_column_gap(fz_html_flow *node, float *pending)
++{
++	float gap = node->type == FLOW_WORD ? *pending : 0;
++	if (node->type == FLOW_WORD)
++		*pending = fz_max(column_spacing(node), -node->w * 0.5f);
++	else if (node->type != FLOW_SBREAK && node->type != FLOW_ANCHOR)
++		*pending = 0;
++	return gap;
++}
++
++/* Tell the text extractor about intentional gaps, without synthesizing
++ * spaces in the searchable string or extending the last cell of a column. */
++static float trailing_gap(fz_html_flow *node)
++{
++	fz_html_flow *next = node->next;
++	while (next && (next->type == FLOW_SBREAK || next->type == FLOW_ANCHOR))
++	{
++		if (next->breaks_line)
++			return 0;
++		next = next->next;
++	}
++	if (!next || next->type != FLOW_WORD)
++		return 0;
++	return fz_max(column_spacing(node), -node->w * 0.5f);
++}
++
++static int walk_string(string_walker *walker, fz_html_flow *node)
+ {
+ 	fz_context *ctx = walker->ctx;
+ 	FT_Face face;
+@@ -317,11 +364,81 @@
+ 		walker->glyph_count = k;
+ 	}
+ 
++	/* Use the same advances for measuring, emergency wrapping and drawing.
++	 * Keep glyphs of a shaped cluster together. The final gap between flow
++	 * nodes is applied only when another word fits on the same line. */
++	{
++		float spacing = column_spacing(node);
++		if (spacing)
++		{
++			int gap = (int)roundf(spacing * walker->scale / node->box->s.layout.em);
++			unsigned int i;
++			for (i = 0; i < walker->glyph_count; ++i)
++			{
++				if (i + 1 == walker->glyph_count && !*walker->end)
++					break;
++				if (i + 1 < walker->glyph_count && walker->glyph_info[i].cluster == walker->glyph_info[i+1].cluster)
++					continue;
++				if (walker->glyph_pos[i].x_advance > 0)
++					walker->glyph_pos[i].x_advance += fz_maxi(gap, -walker->glyph_pos[i].x_advance / 2);
++			}
++		}
++	}
+ 	return 1;
+ }
+ 
++static const char *vertical_mark_text(int c)
++{
++	switch (c)
++	{
++	case 0xb7: return "・";
++	case 0x201c: return "「";
++	case 0x201d: return "」";
++	case 0x2018: return "『";
++	case 0x2019: return "』";
++	default: return NULL;
++	}
++}
++
++int cove_label_rune(int c)
++{
++	const char *mark = vertical_mark_text(c);
++	if (mark)
++		fz_chartorune(&c, mark);
++	return c;
++}
++
++/* Consume a kana and its combining voicing mark as one cell only if
++ * Unicode provides a canonical composition. Leave source bytes untouched. */
++int cove_label_cell(const char **text, int *base, int *mark)
++{
++	*text += fz_chartorune(base, *text);
++	*mark = 0;
++	if (*base >= 0x3041 && *base <= 0x30ff && **text)
++	{
++		uint32_t composed;
++		int next, len = fz_chartorune(&next, *text);
++		if ((next == 0x3099 || next == 0x309a) && ucdn_compose(&composed, *base, next))
++		{
++			*mark = next;
++			*text += len;
++			return composed;
++		}
++	}
++	return *base;
++}
++
+ static const char *get_node_text(fz_context *ctx, fz_html_flow *node)
+ {
++	if (node->vertical_mark)
++	{
++		int c;
++		const char *mark;
++		fz_chartorune(&c, node->content.text);
++		mark = vertical_mark_text(c);
++		if (mark)
++			return mark;
++	}
+ 	if (node->type == FLOW_WORD)
+ 		return node->content.text;
+ 	else if (node->type == FLOW_SPACE)
+@@ -332,22 +449,142 @@
+ 		return "";
+ }
+ 
++/* Share word and punctuation boundaries between local rows and columns.
++ * Treat an apostrophe inside a word and a decimal point inside a number
++ * as part of the run. A width limit can still split an oversized word. */
++enum { COVE_WORD = -1 };
++
++int cove_ascii_word_char(int c)
++{
++	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
++}
++
++int cove_break_class(int c, int previous, const char *next)
++{
++	if (cove_ascii_word_char(c))
++		return COVE_WORD;
++	if ((c == 0x27 || c == 0x2019) && cove_ascii_word_char(previous) && cove_ascii_word_char(*next))
++		return COVE_WORD;
++	if ((c == '.' || c == ',') && previous >= '0' && previous <= '9' && *next >= '0' && *next <= '9')
++		return COVE_WORD;
++	if (c == 0x27 || c == 0x22)
++		return cove_ascii_word_char(previous) ? UCDN_LINEBREAK_CLASS_CL : UCDN_LINEBREAK_CLASS_OP;
++	return ucdn_get_linebreak_class(cove_label_rune(c));
++}
++
++int cove_break_allowed(int before, int after)
++{
++	if (before == COVE_WORD && after == COVE_WORD)
++		return 0;
++	if (before == UCDN_LINEBREAK_CLASS_OP)
++		return 0;
++	return after != UCDN_LINEBREAK_CLASS_CL && after != UCDN_LINEBREAK_CLASS_CP &&
++		after != UCDN_LINEBREAK_CLASS_EX && after != UCDN_LINEBREAK_CLASS_IS &&
++		after != UCDN_LINEBREAK_CLASS_NS && after != UCDN_LINEBREAK_CLASS_CJ;
++}
++
++int cove_column_stop(const int *classes, int count, int rows)
++{
++	int limit = fz_mini(rows, count), stop = limit;
++	while (stop < count && stop > 0 && !cove_break_allowed(classes[stop-1], classes[stop]))
++		--stop;
++	return stop > 0 ? stop : limit;
++}
++
++cove_label_grid cove_measure_label(fz_html_flow *node)
++{
++	cove_label_grid grid = { 0 };
++	int classes[COVE_LABEL_LIMIT], count = 0, start = 0, previous = 0;
++	const char *s = node->content.text;
++	float em = node->box->s.layout.em;
++	fz_html_box *owner = node->box;
++	fz_css_number height;
++	while (owner->up && owner->up->type == BOX_INLINE && !owner->label_mode)
++		owner = owner->up;
++	height = owner->style->height;
++	while (*s && count < COVE_LABEL_LIMIT)
++	{
++		int base, mark;
++		int c = cove_label_cell(&s, &base, &mark);
++		classes[count++] = cove_break_class(c, previous, s);
++		previous = c;
++	}
++	grid.count = grid.rows = count;
++	if (em > 0 && (height.unit == N_SCALE || height.unit == N_LENGTH))
++	{
++		float cells = fz_from_css_number(height, owner->s.layout.em, 0, 0) / em;
++		if (cells > 0 && cells < count)
++			grid.rows = fz_maxi(1, (int)floorf(cells + 0.0001f));
++	}
++	while (start < count)
++	{
++		start += cove_column_stop(classes + start, count - start, grid.rows);
++		grid.start[++grid.columns] = start;
++	}
++	/* Top-align incomplete columns with the rest of this passage. */
++	if (owner->label_mode == COVE_COLUMNS_RL || owner->label_mode == COVE_COLUMNS_LR)
++		grid.rows = fz_maxi(1, (int)floorf(height.value + 0.0001f));
++	return grid;
++}
++
+ static void measure_string_w(fz_context *ctx, fz_html_flow *node, hb_buffer_t *hb_buf)
+ {
+ 	float em = node->box->s.layout.em;
+ 	string_walker walker;
+ 	unsigned int i;
+ 	const char *s;
++	if (node->combined)
++	{
++		node->w = em;
++		if (node->vertical_label)
++			node->w *= cove_measure_label(node).columns;
++		return;
++	}
+ 	node->w = 0;
+ 	s = get_node_text(ctx, node);
+ 	init_string_walker(ctx, &walker, hb_buf, node->bidi_level & 1, node->box->style->font, node->script, node->markup_lang, node->box->style->small_caps, s, 0);
+-	while (walk_string(&walker))
++	while (walk_string(&walker, node))
+ 	{
+ 		int x = 0;
+ 		for (i = 0; i < walker.glyph_count; i++)
+ 			x += walker.glyph_pos[i].x_advance;
+ 		node->w += x * em / walker.scale;
++	}
++}
++
++/* Use the same font and advance for column sizing, painting and extraction.
++ * A horizontal label holds one font per Unicode scalar, even for Han text. */
++float cove_horizontal_text(fz_context *ctx, fz_html_flow *node, fz_text *text, fz_matrix matrix, int logical)
++{
++	const char *s = node->content.text;
++	const char *fonts = node->label_fonts ? s + strlen(s) + 1 : NULL;
++	fz_font *font = node->box->style->font;
++	float width = 0;
++	while (*s)
++	{
++		fz_font *face;
++		int c, gid;
++		float advance;
++		s += fz_chartorune(&c, s);
++		/* A separator at a wrap belongs to the extracted string, but
++		 * should not widen the column or move visible ink off center. */
++		if (!logical && c == ' ' && !*s)
++			break;
++		if (fonts)
++		{
++			memcpy(&font, fonts, sizeof(font));
++			fonts += sizeof(font);
++		}
++		gid = fz_encode_character_with_fallback(ctx, font, c, 0, node->markup_lang, &face);
++		advance = gid < 0 ? 0 : fz_advance_glyph(ctx, face, gid, 0);
++		if (text)
++		{
++			fz_show_glyph_aux(ctx, text, face, matrix, advance, gid, c, c, 0, 0, FZ_BIDI_LTR, node->markup_lang);
++			matrix = fz_pre_translate(matrix, advance, 0);
++		}
++		width += advance;
+ 	}
++	return width;
+ }
+ 
+ static void measure_string_h(fz_context *ctx, fz_html_flow *node)
+@@ -357,12 +594,19 @@
+ 		node->h = fz_from_css_number(node->box->style->leading, em, em, 0);
+ 	else
+ 		node->h = fz_from_css_number_scale(node->box->style->line_height, em);
++	if (node->vertical_label)
++		node->h = fz_max(node->h, (cove_measure_label(node).rows + 0.2f) * em);
++	else if (node->horizontal_run)
++	{
++		float width = cove_horizontal_text(ctx, node, NULL, fz_identity, 0);
++		node->h = fz_max(node->h, (width + 0.2f) * em);
++	}
+ }
+ 
+ 
+ static float measure_line(fz_html_flow *node, fz_html_flow *end, float *baseline)
+ {
+-	float max_a = 0, max_d = 0, h = node->h;
++	float max_a = 0, max_d = 0, h = node->h, before = 0, after = 0;
+ 	while (node != end)
+ 	{
+ 		if (node->type == FLOW_IMAGE)
+@@ -377,6 +621,11 @@
+ 			float s = fz_min(node->box->s.layout.em, node->h);
+ 			float a = s * 0.8f;
+ 			float d = s * 0.2f;
++			if (node->has_ruby)
++			{
++				float *side = node->ruby_after ? &after : &before;
++				*side = fz_max(*side, node->box->s.layout.em * 0.6f);
++			}
+ 			if (a > max_a) max_a = a;
+ 			if (d > max_d) max_d = d;
+ 		}
+@@ -384,8 +633,8 @@
+ 			h = node->h;
+ 		node = node->next;
+ 	}
+-	*baseline = max_a + (h - max_a - max_d) / 2;
+-	return h;
++	*baseline = before + max_a + (h - max_a - max_d) / 2;
++	return h + before + after;
+ }
+ 
+ static void layout_line(fz_context *ctx, float indent, float page_w, float line_w, int align, fz_html_flow *start, fz_html_flow *end, fz_html_box *box, float baseline, float line_h)
+@@ -393,8 +642,10 @@
+ 	float x = box->s.layout.x + indent;
+ 	float y = box->s.layout.b;
+ 	float slop = page_w - line_w;
++	float gap = 0;
+ 	float justify = 0;
+ 	float va;
++	int column_end = 0, shift = 0;
+ 	int n, i;
+ 	fz_html_flow *node;
+ 	fz_html_flow **reorder;
+@@ -485,6 +736,21 @@
+ 		else if (node->type == FLOW_SHYPHEN && node->breaks_line)
+ 			w = node->w;
+ 
++		x += take_column_gap(node, &gap);
++		/* Keep logical positions in source order. Count each group once
++		 * per line and mirror its painted cells within that group. */
++		if (node->vertical_label && node->box->label_mode == COVE_COLUMNS_RL)
++		{
++			if (i >= column_end)
++			{
++				shift = 0;
++				for (column_end = i + 1; column_end < n && reorder[column_end]->box == node->box; ++column_end)
++					if (reorder[column_end]->vertical_label)
++						++shift;
++			}
++			node->column_shift = (short)fz_clampi(shift, SHRT_MIN, SHRT_MAX);
++			shift -= 2;
++		}
+ 		node->x = x;
+ 		x += w;
+ 
+@@ -561,7 +827,11 @@
+ 				break;
+ 			}
+ 			node->y = y + baseline + va;
+-			node->h = node->box->s.layout.em;
++			/* Center the ink, background and link box on the surrounding text. */
++			if (node->horizontal_run || node->vertical_label)
++				node->y += 0.3f * (node->h - node->box->s.layout.em);
++			else
++				node->h = node->box->s.layout.em;
+ 		}
+ 	}
+ 
+@@ -723,7 +993,7 @@
+ 	{
+ 		/* Left 2 Right */
+ 		init_string_walker(ctx, &walker, hb_buf, 0 /* L2R */, node->box->style->font, node->script, node->markup_lang, node->box->style->small_caps, text, 1);
+-		while (walk_string(&walker))
++		while (walk_string(&walker, node))
+ 		{
+ 			unsigned int i;
+ #ifdef DEBUG_DESPERATE_SPLITTING
+@@ -773,7 +1043,7 @@
+ 	{
+ 		/* Right 2 Left */
+ 		init_string_walker(ctx, &walker, hb_buf, 1 /* R2L */, node->box->style->font, node->script, node->markup_lang, node->box->style->small_caps, text, 1);
+-		while (walk_string(&walker))
++		while (walk_string(&walker, node))
+ 		{
+ 			unsigned int i;
+ #ifdef DEBUG_DESPERATE_SPLITTING
+@@ -843,7 +1113,7 @@
+ {
+ 	fz_html_flow *node, *line, *candidate, *desperate;
+ 	fz_html_flow *start_flow = NULL;
+-	float line_w, candidate_w, desperate_w, indent, bounds_w;
++	float line_w, candidate_w, desperate_w, indent, bounds_w, gap = 0, word_gap;
+ 	int justify_align;
+ 	int align;
+ 	fz_html_restarter *restart = ld->restart;
+@@ -936,9 +1206,19 @@
+ 		{
+ 			float xs = 1, ys = 1, s;
+ 			float aspect = 1;
++			fz_html_box *root = box;
+ 			float max_w = ld->bounds[R] - ld->bounds[L]; // current block content box width
+ 			float max_h = ld->page[B] - ld->page[T]; // page height (excluding page margins)
+ 
++			while (root->up)
++				root = root->up;
++			if (root->vertical_page)
++			{
++				float tmp = max_w;
++				max_w = max_h;
++				max_h = tmp;
++			}
++
+ 			/* NOTE: We ignore the image DPI here, since most images in EPUB files have bogus values. */
+ 			node->w = node->content.image->w * 72.0f / 96.0f;
+ 			node->h = node->content.image->h * 72.0f / 96.0f;
+@@ -961,6 +1241,12 @@
+ 			s = fz_min(xs, ys);
+ 			node->w = node->w * s;
+ 			node->h = node->h * s;
++			if (root->vertical_page)
++			{
++				float tmp = node->w;
++				node->w = node->h;
++				node->h = tmp;
++			}
+ 
+ 		}
+ 		else if (node->type == FLOW_ANCHOR)
+@@ -996,6 +1282,8 @@
+ 	while (node)
+ 	{
+ 
++		word_gap = take_column_gap(node, &gap);
++		line_w += word_gap;
+ 		switch (node->type)
+ 		{
+ 		default:
+@@ -1016,7 +1304,7 @@
+ 			if (node->overflow_wrap && node != line)
+ 			{
+ 				desperate = node;
+-				desperate_w = line_w;
++				desperate_w = line_w - word_gap;
+ 			}
+ 			line_w += node->w;
+ 			break;
+@@ -1074,6 +1362,7 @@
+ 
+ 			line = break_at;
+ 			node = break_at;
++			gap = 0;
+ 			candidate = NULL;
+ 			candidate_w = 0;
+ 			desperate = NULL;
+@@ -4090,9 +4379,44 @@
+ 	/* Only print the list mark if the restart point is the first entry in this box. */
+ 	if (box->list_item && first_entry)
+ 		draw_list_mark(ctx, box, page_top, page_bot, dev, ctm, box->list_item);
++
++}
++
++static void draw_ruby(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html_flow *node, float page_top)
++{
++	const char *reading = node->content.text + strlen(node->content.text) + 1;
++	fz_font *font = node->box->style->font;
++	unpacked_color color = unpack_color(node->box->style->text_fill_color);
++	float em = node->box->s.layout.em;
++	fz_matrix trm = fz_scale(em * 0.5f, -em * 0.5f);
++	float width = fz_measure_string(ctx, font, trm, reading, 0, 0, FZ_BIDI_LTR, node->markup_lang).e;
++	fz_text *text;
+ 
++	if (width <= 0 || node->w <= 0)
++		return;
++	/* Keep the base advance unchanged so search and selection stay contiguous. */
++	if (width > node->w)
++		trm.a *= node->w / width;
++	trm.e = node->x + fz_max(0, (node->w - width) / 2);
++	/* Base ascent/descent are 0.8/0.2 em. Leave a 0.2 em gap on either side. */
++	trm.f = node->y - page_top + (node->ruby_after ? 0.8f : -1.0f) * em;
++	text = fz_new_text(ctx);
++	fz_try(ctx)
++	{
++		fz_show_string(ctx, text, font, trm, reading, 0, 0, FZ_BIDI_LTR, node->markup_lang);
++		fz_begin_metatext(ctx, dev, FZ_METATEXT_ACTUALTEXT, "");
++		fz_fill_text(ctx, dev, text, ctm, fz_device_rgb(ctx), color.rgb, color.a, fz_default_color_params);
++		fz_end_metatext(ctx, dev);
++	}
++	fz_always(ctx)
++		fz_drop_text(ctx, text);
++	fz_catch(ctx)
++		fz_rethrow(ctx);
+ }
+ 
++int cove_is_column_device(fz_device *);
++void cove_show_combined(fz_context *, fz_device *, fz_text *, fz_html_flow *, float, float);
++
+ static int draw_flow_box(fz_context *ctx, fz_html_box *box, float page_top, float page_bot, fz_device *dev, fz_matrix ctm, hb_buffer_t *hb_buf, fz_html_restarter *restart)
+ {
+ 	fz_html_flow *node;
+@@ -4160,7 +4484,7 @@
+ 				fz_css_color bg;
+ 				const char *s;
+ 				float x, y;
+-				float em;
++				float em, spacing, tail_gap;
+ 
+ 				if (node->type == FLOW_SPACE && node->breaks_line)
+ 					continue;
+@@ -4176,6 +4500,9 @@
+ 					draw_rect(ctx, dev, ctm, page_top, bg,
+ 						node->x, node->y - 0.8f * node->h, node->x + node->w, node->y + 0.2f * node->h);
+ 
++				if (node->has_ruby && style->text_fill_color.a)
++					draw_ruby(ctx, dev, ctm, node, page_top);
++
+ 				line_width = fz_from_css_number(style->text_stroke_width, em, em, 0);
+ 				filling = style->text_fill_color.a != 0;
+ 				stroking = style->text_stroke_color.a != 0;
+@@ -4257,6 +4584,13 @@
+ 				if (!text)
+ 					text = fz_new_text(ctx);
+ 
++				spacing = column_spacing(node);
++				tail_gap = spacing ? trailing_gap(node) : 0;
++				if (node->combined)
++				{
++					cove_show_combined(ctx, dev, text, node, page_top, tail_gap);
++					continue;
++				}
+ 				if (node->bidi_level & 1)
+ 					x = node->x + node->w;
+ 				else
+@@ -4272,7 +4606,7 @@
+ 
+ 				s = get_node_text(ctx, node);
+ 				init_string_walker(ctx, &walker, hb_buf, node->bidi_level & 1, style->font, node->script, node->markup_lang, style->small_caps, s, 0);
+-				while (walk_string(&walker))
++				while (walk_string(&walker, node))
+ 				{
+ 					float node_scale = node->box->s.layout.em / walker.scale;
+ 					unsigned int i;
+@@ -4298,6 +4632,8 @@
+ 					while (walker.start + k < walker.end)
+ 					{
+ 						n = fz_chartorune(&c, walker.start + k);
++						if (node->vertical_mark && !cove_is_column_device(dev))
++							fz_chartorune(&c, node->content.text);
+ 
+ 						/* render with hyphen-minus glyph, but encode unicode text as soft-hyphen */
+ 						if (node->type == FLOW_SHYPHEN)
+@@ -4309,7 +4645,16 @@
+ 							{
+ 								trm.e = x + walker.glyph_pos[i].x_offset * node_scale;
+ 								trm.f = y - walker.glyph_pos[i].y_offset * node_scale - page_top;
+-								fz_show_glyph(ctx, text, walker.font, trm,
++								if (spacing)
++								{
++									float adv = (float)walker.glyph_pos[i].x_advance / walker.scale;
++									if (i + 1 == walker.glyph_count && !*walker.end)
++										adv += tail_gap / em;
++									fz_show_glyph_aux(ctx, text, walker.font, trm, adv, walker.glyph_info[i].codepoint,
++										c, c, 0, node->bidi_level, box->markup_dir, node->markup_lang);
++								}
++								else
++									fz_show_glyph(ctx, text, walker.font, trm,
+ 										walker.glyph_info[i].codepoint, c,
+ 										0, node->bidi_level, box->markup_dir, node->markup_lang);
+ 								c = -1; /* for subsequent glyphs in x-to-many mappings */

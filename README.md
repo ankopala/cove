@@ -1,6 +1,15 @@
+<img src="App/Resources/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png" width="112" height="112" alt="Cove app icon">
+
 # Cove
 
-Cove is a fast, keyboard-driven, native macOS document reader built with AppKit, MuPDF and DjVuLibre.
+Cove is a keyboard-driven document reader for macOS 13 and later. Open PDFs,
+DjVu books, EPUB, FB2, CBZ comics, XPS/OXPS and images in native tabs.
+Read continuously or in single and paired pages, including right-to-left
+spreads. Save bookmarks, crop margins for reading or follow a document with
+adjustable auto scroll.
+
+Cove uses AppKit, MuPDF and DjVuLibre. The current build is intended for
+local testing. It uses an ad hoc signature and has not been notarized.
 
 **License:** [AGPL-3.0](LICENSE). MuPDF is statically linked; Cove preserves the MuPDF/Artifex copyright and license notices. The app also links DjVuLibre (GPL-2.0-or-later) and bundles its COPYING and COPYRIGHT files.
 
@@ -19,9 +28,21 @@ xcodebuild -project App/Cove.xcodeproj -scheme Cove \
   ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO build
 ```
 
+Check the compiled app icon, notices, CPU architectures and local signature
+integrity after building. This check does not establish Developer ID signing
+or notarization.
+
+```sh
+python3 Tests/CoreTests/app_bundle.py build/DerivedData/Build/Products/Release/Cove.app
+```
+
 MuPDF is pinned to tag `1.28.7`. The build produces `arm64`, `x86_64`, and universal static libraries under `build/mupdf/`.
 
-Rebuild MuPDF after upgrading to P2f. FreeType decodes WOFF2 through the macOS
+Rebuild MuPDF and then the app after pulling changes to EPUB navigation, page progression, search, Chinese line breaking, font handling, ruby or vertical layout.
+The build applies `scripts/mupdf/epub-navigation.patch` to a build-directory
+copy of the pinned parser. The MuPDF checkout stays unchanged.
+
+FreeType decodes WOFF2 through the macOS
 Compression library using a private adapter in `scripts/freetype/`. MuPDF's separate
 Brotli encoder stays disabled. Standalone programs linking these archives must
 also link `-lcompression`.
@@ -67,6 +88,10 @@ slice on a Mac with Rosetta.
 
 ```sh
 python3 -B Tests/CoreTests/bundled_fonts.py build/DerivedData/Build/Products/Release/Cove.app
+python3 -B Tests/CoreTests/epub_fonts.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_ruby.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_vertical.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_search.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
 ```
 
 ## Run the reader
@@ -96,10 +121,11 @@ navigation, and quad-accurate highlights that follow zoom and rotation.
 Cancellation takes effect between pages; an in-flight page extraction is not
 interrupted. Highlights are attached only to visible pages.
 
-Pinch gestures use AppKit's continuous native magnification as a bitmap preview,
-without clearing images or scheduling renders. The final zoom is quantized and
-rendered once at the gesture end, preserving the viewport anchor and keeping the
-old bitmap visible until the sharper replacement arrives.
+Pinch gestures resize the existing page bitmaps around a fixed point. Each
+gesture starts at the exact scale left by the previous one. Only the bitmap
+resolution is rounded to a 25-percentage-point step during a pinch. New
+renders are requested after the gesture, when the visible pages or resolution
+have changed. The old bitmaps stay visible while replacements arrive.
 
 P2c adds a hierarchical table-of-contents sidebar, internal-link hit testing and
 destination navigation, and mouse text selection with quad-accurate highlighting
@@ -118,10 +144,244 @@ Zoom and rotation reuse drawing commands independently of the bitmap cache.
 If recording or replay fails, Cove retries with direct page rendering.
 
 P2f adds CBZ comics, EPUB and FictionBook (.fb2) to the open panel and Finder
-document declarations alongside PDF, XPS/OXPS and images. Reflowable books use
-a fixed A5 layout with 11 pt base type. Resizing and zooming preserve pagination.
-MuPDF may warn about EPUB 3.0 even when chapters render. Advanced EPUB 3
-features and complex Chinese typography have not been validated.
+document declarations alongside PDF, XPS/OXPS and images. EPUB and FB2 open
+at A5 with 11 pt base type. FB2 keeps its A5 pagination.
+
+Use **View → EPUB Page Size** to choose how an EPUB is paginated.
+
+- **Adaptive Width** (default) fits the reading area horizontally and keeps
+  the page height at 595 pt.
+- **Adaptive Width & Height** fits both dimensions to the reading area.
+- **A4**, **A5**, **A6** and **Custom…** keep the page size fixed when the
+  window or sidebar changes size. Custom width and height each accept whole
+  numbers from 100 to 4096 pt.
+
+Adaptive sizing waits 180 ms after resizing stops. It accounts for zoom,
+cropping and the gutter between facing pages. At 90° and 270° rotation,
+adaptive sizing pauses until the pages are upright or upside down again.
+With **Remember reading position and zoom** enabled, Cove saves the page
+size choice for each book, including both dimensions for custom pages.
+
+The other EPUB controls in **View** apply to the current tab.
+
+| Control | Options |
+| --- | --- |
+| EPUB Text Size | 9, 11, 14, 18 or 22 pt |
+| EPUB Line Spacing | Book Default, 1.2×, 1.5×, 1.8× or 2× |
+| EPUB Page Margins | Book Default, 8, 16, 24 or 32 pt on all four sides |
+| EPUB First Line Indent | Book Default, None, 1 em or 2 em |
+
+Line spacing sets the line height relative to the text size in common body
+elements. Page margins control the outer page box. First Line Indent applies
+to the first line of each HTML paragraph (`p`) and scales with its font size.
+It preserves literal spaces in the text, which can add to the indentation.
+Each **Book Default** option resets only that setting. Reopening starts at
+11 pt with the book's styles. Cove uses the saved text anchor to find your
+place again.
+
+When a chapter's HTML root has neither `lang` nor `xml:lang`, it inherits
+the first nonblank `dc:language` in the EPUB package. Language tags on
+paragraphs and spans override the inherited language. In Chinese text,
+Cove treats “ and ” as opening and closing punctuation and keeps · and ・
+off the start of a wrapped line.
+
+For Chinese font fallback, an explicit Hans or Hant script takes precedence
+over the region. CN and SG select Simplified Chinese, while TW, HK and MO
+select Traditional Chinese. A bare `zh` leaves the script unspecified.
+
+Cove matches embedded `@font-face` family names case-insensitively and
+tries font URLs in order, skipping missing or invalid files. It skips
+`local()` without looking up installed fonts. If an embedded Latin font
+lacks Chinese glyphs, the bundled Source Han Serif supplies them.
+
+Cove places simple ruby readings above horizontal text and to the right
+of vertical text in either column order. Set `ruby-position: under` on
+`ruby` or an ancestor to place readings below or to the left instead.
+`over` restores the default side. Cove also accepts the `-epub-` and
+`-webkit-` prefixes and the legacy values `before` and `after`.
+Each line reserves space on both sides when it contains both placements.
+
+For example, `<ruby>重庆<rt>chóng qìng</rt></ruby>` keeps 重庆 together
+when wrapping. Search and copy use the base text. A ruby element can
+contain several such pairs, with optional `rb` and `rp` tags. Each base
+supports up to eight Han characters and each plain-text reading up to
+128 UTF-8 bytes. Longer or more complex sequences fall back to inline
+content.
+
+EPUB chapters can set `writing-mode: vertical-rl` or `vertical-lr` on
+`html` or `body`. Cove also recognizes the `-epub-` and `-webkit-` prefixes.
+Text flows down the page, with columns starting on the right or left.
+Han characters and images stay upright, and Latin runs turn sideways.
+Cove uses the font's OpenType vertical alternates for common punctuation
+and Japanese kana. For punctuation without an alternate, it tries the
+corresponding Unicode vertical form in the same font, then a fallback
+font. In vertical Chinese text, Cove displays curly quotes around Han
+text as corner marks. For example, “外‘内’文” appears as 「外『内』文」.
+Search and copy keep the original curly quotes. The conversion uses
+nearby text and language tags, so quotes split across markup or spaces
+may be ambiguous.
+A middle dot between Han characters in one text run uses a full-width
+centered mark in vertical text. Search and copy preserve the original dot.
+
+Vertical chapters honor CSS `letter-spacing` lengths such as `0.25em` and
+`2pt`. Use `normal` to reset inherited spacing. Spacing applies between
+glyph clusters, with each combined number or inline horizontal label
+counting as one cell. Cove limits spacing to −0.5em through 4em and
+limits negative spacing further for narrow glyphs. Horizontal chapters
+keep their existing spacing.
+
+Search, selection and links follow the columns. Different chapters can use
+different writing modes.
+
+In vertical chapters, a short inline label such as
+`<span style="writing-mode:horizontal-tb">EPUB</span>` reads left to right.
+The label keeps its natural width and widens the column as needed. It stays
+together when wrapping. A label can contain one to six ASCII letters and
+digits or one to six Han characters. For example,
+`<span style="writing-mode:horizontal-tb">E<b>PU</b>B</span>` keeps the
+middle letters bold. The six-character limit applies to the entire label
+unless the book specifies a wrapping width as described below.
+
+For longer horizontal passages in a vertical chapter, Cove reads a
+positive font-relative width up to 12 em on an inline or inline-block
+element. For example,
+`<span style="writing-mode:horizontal-tb;width:2em">天地玄黃宇宙洪荒</span>`
+normally puts two Han characters on each row. Rows fill the column from
+top to bottom and can continue in the next column or on the next page.
+Cove uses glyph advances to fit each row and always places at least one
+character. A single row can therefore exceed a very narrow width.
+
+This wrapping accepts Han characters mixed with ASCII letters, digits
+and common punctuation. Cove can wrap between Han characters and English
+words even without spaces. A trailing space at an automatic break remains available to
+search and copy without affecting the visible alignment. Search and copy
+can span automatic column breaks within a page. Search is still page by page.
+
+In horizontal chapters, an inline or inline-block element can contain a
+vertical label of up to six cells. A positive fixed or font-relative
+height lets up to twelve cells wrap as a unit. Labels can mix Han
+characters, hiragana, katakana and common CJK punctuation.
+For example, `<span style="writing-mode:vertical-rl;height:2em">甲乙丙丁</span>`
+puts 甲乙 on the right and 丙丁 on the left. Use `vertical-lr` to start
+on the left. Without a positive fixed or font-relative height, the label
+occupies one column. Cove tries to keep opening brackets with the
+following character and closing marks, small kana and long vowel marks
+with the preceding character. When no such break fits, the height limit
+takes priority. The surrounding line grows to fit the label, which wraps
+as a unit. Search highlights follow the displayed columns, and selection
+copies the original text.
+
+For vertical passages longer than twelve cells, use a positive
+font-relative height up to 12 em. Cove fills complete
+columns, then wraps between columns onto the next line or page. Each
+line starts on the right for `vertical-rl` and on the left for
+`vertical-lr`. A short final column aligns to the top. Highlighting and
+copying follow the source order in both directions. Longer passages with
+fixed point heights or percentage heights keep the
+surrounding layout.
+
+A kana followed by a combining dakuten or handakuten (U+3099 or U+309A)
+occupies one cell when Unicode defines a composed form. For example,
+`が` and `か` followed by U+3099 look the same and match the same search.
+Copying preserves the original code points. Unsupported combinations
+retain the normal layout. In a vertical passage with the height described
+above, each ASCII letter or digit occupies one upright cell.
+
+Both wrapping directions support changes in font family, weight or style
+inside `span`, `b`, `strong`, `i` and `em`. With `white-space: normal`,
+Cove collapses runs of ASCII spaces, tabs and source line endings, even
+across style boundaries. A space occupies one cell in vertical text.
+
+In both directions, Cove tries to keep an opening bracket with the next
+character and a closing mark with the preceding one. It keeps English
+words, contractions such as `don't` and numbers such as `3.14` together
+when they fit. If no legal break fits, the size limit takes priority.
+
+A `<br/>` between text runs starts a new local row or column.
+For example, `<span style="writing-mode:horizontal-tb;width:6em">天A2<br/>B3地</span>`
+keeps both rows in the surrounding vertical column when they fit. Search
+and copy treat a break as a space. Each additional consecutive break
+leaves one blank row or column. Leading or trailing breaks use ordinary
+HTML layout. These rules require the font-relative width or height
+described above.
+
+Both kinds of label allow a single text node inside nested inline elements
+(`span`, `a`, `em`, `strong`, `b` and `i`). For example,
+`<span style="writing-mode:vertical-rl;height:2em"><b>甲乙丙丁</b></span>`
+keeps the two columns and bold type. The nearest explicit writing mode
+takes precedence. A height in em uses the font size of the element that
+establishes the vertical label.
+
+Both directions support adjacent runs. In a vertical label such as
+`<span style="writing-mode:vertical-rl;height:2em">甲<b>乙丙</b>丁</span>`,
+the bold text spans two columns. The runs can vary in font family, weight
+and style. A link can wrap the whole label. Runs with separate links,
+fragment targets, colors or font sizes keep their ordinary HTML layout.
+
+For tate-chu-yoko, a simple inline element with `text-combine-upright: all`
+can place one to four ASCII letters or digits in a single upright cell.
+For example, `第<span style="text-combine-upright:all">12</span>章` keeps
+12 horizontal. The older `-epub-text-combine: horizontal` and
+`-webkit-text-combine: horizontal` forms also work. Use
+`text-combine-upright: digits 4` to combine decimal runs of up to four
+digits within a text node. The limit can be 2, 3 or 4 and defaults to 2.
+Longer runs keep their normal orientation. Use `none` to disable inherited
+combining. Horizontal chapters are unaffected.
+
+Cove reads `page-progression-direction="rtl"` from the EPUB spine.
+In these books, ⌘3 puts the earlier page on the right and ⌘4 puts it on
+the left. The Two Pages default follows the book, while Two Pages (RTL)
+always opens right-to-left. Saved layouts take precedence. Other books
+use left-to-right progression unless you choose a right-to-left spread.
+
+With the EPUB reader focused, the left arrow advances in a right-to-left
+book and the right arrow goes back. In a spread the arrows follow its
+visible direction, including manual overrides. Presentation uses the
+same mapping. Page Down and n always advance in document order.
+
+EPUB search can match a phrase split by automatic wrapping on the same
+page, including Chinese text with ruby. Each matching line is highlighted
+as part of one result. Spaces, explicit line breaks and paragraph boundaries
+still separate words. Search does not span pages.
+
+Cove prepares the new pagination in the background. You can continue
+reading while it works. Only the latest request can replace the current
+pages. When the layout changes, Cove restores the position you reached,
+clears the text selection and reruns an open search without jumping to
+the first result.
+
+EPUB support is under active development. EPUB 3 prefers the XHTML table
+of contents and EPUB 2 prefers NCX. If the preferred navigation file is
+missing or yields no entries, Cove tries the alternative. A missing table
+of contents can leave the sidebar empty while the chapters remain readable.
+Use View → Back (⌘[) after following a footnote, even when the book
+has no return link. View → Forward (⌘]) revisits the position you left.
+Each tab remembers up to 64 jumps until it closes. Ordinary scrolling
+does not add entries.
+
+EPUB history and bookmarks store a chapter and content offset alongside
+the page and viewport. Older history gains an anchor on the next save.
+Editing bookmarks upgrades eligible older marks for that book in the same
+write. Pages without a usable anchor retain their page-based position.
+Anchors assume unchanged chapter order and content.
+
+The reader passes the same page dimensions, base font size, line spacing,
+margins and first-line indent to its independent rendering, search and thumbnail workers.
+Complex layouts and multilingual typography still need further testing.
+
+Test navigation, nested Chinese headings, encoded relative links, fallback
+and final chapter search with generated EPUB 2 and 3 books. The EPUB 3
+footnote fixture checks same-page anchors, cross-chapter notes and backlinks.
+It also serializes a reading position, reopens the book with every menu
+preset and two additional page sizes, and compares the restored line
+against independent text search results.
+For each layout it verifies the background search page count and hit
+coordinates, then compares full-page and thumbnail pixels with direct
+renders at the corresponding scales.
+
+```sh
+python3 Tests/CoreTests/epub_navigation.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+```
 
 P3a groups documents into native macOS tabs. Select multiple files in Open or
 drop another file on a reader. Reopening a path selects its existing tab.
@@ -155,9 +415,11 @@ Bookmark…** on a bookmarked page to label it. An empty name resets the label
 to the page number.
 
 Bookmarks are saved separately in `~/Library/Application Support/Cove/bookmarks.json`
-even when automatic position saving is disabled. Each file path has one
-bookmark per page. Moving a file changes its key. Pages beyond the current
-document length are hidden. A damaged bookmark file is left untouched.
+even when automatic position saving is disabled. If EPUB reflow brings
+several bookmarks onto one page, each has a numbered menu entry. Rename
+and Remove let you choose which one to edit. Moving a file changes its key.
+Cove resolves anchors before hiding out-of-range bookmarks. A damaged
+bookmark file is left untouched.
 
 Appearance follows macOS by default and can be set to Light or Dark. Night
 Reading is independent. It darkens the page and canvas, lightens text and
@@ -226,7 +488,7 @@ page images, so the original text layer and links are not preserved.
 | ⌘, | Open Settings |
 | ⌘Shift+N | Toggle Night Reading |
 | ⌘/ | Toggle the status bar |
-| ⌘1 / ⌘2 / ⌘3 / ⌘4 | Continuous / single page / two pages / two pages (RTL) |
+| ⌘1 / ⌘2 / ⌘3 / ⌘4 | Continuous / single page / two pages in book order / opposite spread direction |
 | ⌘Shift+P | Start presentation |
 | ⌘P | Print the active document |
 | Space / Shift+Space | Next / previous screen |
@@ -234,8 +496,10 @@ page images, so the original text layer and links are not preserved.
 | [ / ] | Slow down / speed up during auto scroll |
 | Space or Escape | Stop auto scroll when active |
 | j / k or ↓ / ↑ | Scroll down / up |
+| ← / → | Turn EPUB pages according to the reading direction |
 | n / p or PgDn / PgUp | Next / previous page |
 | g / G or Home / End | First / last page |
+| ⌘[ / ⌘] | Back / forward after following a link, outline entry, bookmark or page-number jump |
 | ⌘L | Go to a page by number (1 through the last page) |
 | Ctrl+⌘F / F11 | Toggle full screen when macOS passes the key to Cove |
 | ⌘= or ⌘+ / ⌘- / ⌘0 | Zoom in / out / actual size |
@@ -353,8 +617,11 @@ COVE_SEARCH_TEST_QUERY="page 500" \
   "$COVE" --reader-search-stress-test build/smoke/500-page.pdf
 ```
 
-Simulate 60 pinch-preview frames and verify zero preview renders, one final
-commit, anchor preservation, zoom-out, and sub-quantization gestures:
+Simulate 60 incremental pinch events in a desktop window. Check for no
+renders during the gesture, one final render generation, anchor preservation
+and continuous scale across small consecutive gestures. For a trackpad check,
+stop between zoom steps, lift both fingers, then pinch again at the same point.
+Check the first frame and the release at a page edge as well as in the center.
 
 ```sh
 "$COVE" --reader-pinch-stress-test build/smoke/100-page.pdf
@@ -410,7 +677,12 @@ external test URL.
 
 `Tests/fixtures/make_fixture.py` regenerates the small PDF fixture. Do not add large test documents to Git.
 
-The page view smoke script also exercises thumbnail generation on a
+The page view smoke script checks adaptive and fixed EPUB page sizes, recovery after a
+failed request, rapid resizes, cancellation before delivery and relocation
+in a generated book. It measures line height, page insets and footnote
+destinations against a chapter with its own styles. A Chinese fixture checks
+punctuation at line boundaries, nested language changes and first-line
+indentation at 12 and 18 pt. The script also exercises thumbnail generation on a
 1,000-page PDF, including rapid jumps, rotation, cache reuse and shutdown.
 The desktop layout test checks page selection in both directions and
 switching between the two sidebar panels.

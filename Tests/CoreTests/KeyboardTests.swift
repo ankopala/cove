@@ -5,10 +5,10 @@ enum KeyboardTests {
     static func main() {
         func action(_ key: String, _ flags: NSEvent.ModifierFlags = [], code: UInt16 = 0,
                     reading: Bool = true, tabs: Bool = false, search: Bool = false,
-                    full: Bool = false, scrolling: Bool = false) -> CoveKeyHandler.Action? {
+                    full: Bool = false, scrolling: Bool = false, rtl: Bool? = nil) -> CoveKeyHandler.Action? {
             CoveKeyHandler.action(keyCode: code, characters: key, flags: flags,
                                   reading: reading, hasTabs: tabs,
-                                  searchVisible: search, fullScreen: full, scrolling: scrolling)
+                                  searchVisible: search, fullScreen: full, scrolling: scrolling, epubRTL: rtl)
         }
 
         for key in ["a", "[", "]", "j", "k", "n", "p", "g", "G", " "] {
@@ -16,6 +16,19 @@ enum KeyboardTests {
             for flags: NSEvent.ModifierFlags in [.control, .option, .command, [.command, .shift]] {
                 precondition(action(key, flags) == nil)
             }
+        }
+        precondition(action("", code: 123) == nil && action("", code: 124) == nil)
+        for rtl in [false, true] {
+            let forward: UInt16 = rtl ? 123 : 124
+            let back: UInt16 = rtl ? 124 : 123
+            precondition(action("", .function, code: forward, rtl: rtl) == .page(1))
+            precondition(action("", .function, code: back, rtl: rtl) == .page(-1))
+            precondition(action("", code: forward, reading: false, rtl: rtl) == nil)
+            precondition(action("", [.command, .shift], code: back, rtl: rtl) == nil)
+            precondition(action("n", rtl: rtl) == .page(1) && action("p", rtl: rtl) == .page(-1))
+            precondition(action("", code: 121, rtl: rtl) == .page(1))
+            precondition(CoveKeyHandler.presentationKey(code: forward, characters: "", flags: [], rtl: rtl) == .next)
+            precondition(CoveKeyHandler.presentationKey(code: back, characters: "", flags: [], rtl: rtl) == .previous)
         }
         precondition(action("a") == .toggleScroll)
         precondition(action(" ", scrolling: true) == .stopScroll)

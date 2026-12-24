@@ -1,0 +1,253 @@
+--- a/source/html/epub-doc.c
++++ b/source/html/epub-doc.c
+@@ -56,7 +56,8 @@
+ 	int spine_len;
+ 	epub_chapter **spine;
+ 	fz_outline *outline;
+-	char *dc_title, *dc_creator;
++	char *dc_title, *dc_creator, *dc_language;
++	int progression_rtl;
+ 	epub_accelerator *accel;
+ 	uint32_t user_css_sum; /* cached checksum of current user_css */
+ 
+@@ -85,6 +86,10 @@
+ 	int number;
+ 	fz_html *html;
+ };
++
++float cove_find_vertical_target(fz_html *, const char *, float *);
++static fz_matrix cove_page_matrix(fz_html *html);
++static void cove_draw_vertical(fz_context *, epub_page *, fz_device *, fz_matrix);
+ 
+ static uint32_t
+ checksum_css(fz_context *ctx, const char *css)
+@@ -243,15 +248,19 @@
+ 			{
+ 				float y;
+ 				fz_html *html = epub_get_laid_out_html(ctx, doc, ch);
+-				int ph = html->page_h;
++				float ph = html->page_h;
++				/* Fragment coordinates are relative to the content box. */
++				float top = html->page_margin[T], x = 0;
++				fz_matrix transform = cove_page_matrix(html);
+ 
+ 				/* Search for a matching fragment */
+-				y = fz_find_html_target(ctx, html, s+1);
++				y = html->metadata.vertical ? cove_find_vertical_target(html, s+1, &x) : fz_find_html_target(ctx, html, s+1);
+ 				fz_drop_html(ctx, html);
+-				if (y >= 0)
++				if (y >= 0 && ph > 0)
+ 				{
+ 					int page = y / ph;
+-					return fz_make_link_dest_xyz(i, page, 0, y - page * ph, 0);
++					fz_point point = fz_transform_point_xy(x, top + y - page * ph, transform);
++					return fz_make_link_dest_xyz(i, page, point.x, point.y, 0);
+ 				}
+ 			}
+ 			return fz_make_link_dest_xyz(i, 0, 0, 0, 0);
+@@ -453,6 +462,10 @@
+ 	return ch;
+ }
+ 
++fz_html *cove_parse_html(fz_context *ctx,
++	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
++	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css, const char *language);
++
+ static fz_html *
+ epub_parse_chapter(fz_context *ctx, epub_document *doc, epub_chapter *ch)
+ {
+@@ -472,7 +485,7 @@
+ 	if (!buf)
+ 		buf = fz_new_buffer_from_printf(ctx, "<html><body><p><i>ERROR: cannot find chapter %<</i></p></body></html>", ch->path);
+ 	fz_try(ctx)
+-		html = fz_parse_html(ctx, doc->set, zip, base_uri, buf, doc->super.user_css, 1, 1, FZ_HTML_FLAVOR_DEFAULT, doc->super.publisher_css);
++		html = cove_parse_html(ctx, doc->set, zip, base_uri, buf, doc->super.user_css, 1, 1, FZ_HTML_FLAVOR_DEFAULT, doc->super.publisher_css, doc->dc_language);
+ 	fz_always(ctx)
+ 		fz_drop_buffer(ctx, buf);
+ 	fz_catch(ctx)
+@@ -487,7 +500,11 @@
+ 	fz_html *html = epub_parse_chapter(ctx, doc, ch);
+ 	fz_try(ctx)
+ 	{
+-		fz_layout_html(ctx, html, doc->super.layout_w, doc->super.layout_h, doc->super.layout_em);
++		html->tree.root->vertical_page = html->metadata.vertical != 0;
++		if (html->metadata.vertical)
++			fz_layout_html(ctx, html, doc->super.layout_h, doc->super.layout_w, doc->super.layout_em);
++		else
++			fz_layout_html(ctx, html, doc->super.layout_w, doc->super.layout_h, doc->super.layout_em);
+ 		accelerate_chapter(ctx, doc, ch, html);
+ 	}
+ 	fz_catch(ctx)
+@@ -515,6 +532,7 @@
+ 	bbox.y0 = 0;
+ 	bbox.x1 = html->page_w + html->page_margin[L] + html->page_margin[R];
+ 	bbox.y1 = html->page_h + html->page_margin[T] + html->page_margin[B];
++	bbox = fz_transform_rect(bbox, cove_page_matrix(html));
+ 	fz_drop_html(ctx, html);
+ 	return bbox;
+ }
+@@ -524,7 +542,10 @@
+ {
+ 	epub_page *page = (epub_page*)page_;
+ 
+-	fz_draw_html(ctx, dev, ctm, page->html, page->number);
++	if (page->html->metadata.vertical)
++		cove_draw_vertical(ctx, page, dev, ctm);
++	else
++		fz_draw_html(ctx, dev, ctm, page->html, page->number);
+ }
+ 
+ static fz_link *
+@@ -533,7 +554,11 @@
+ 	epub_page *page = (epub_page*)page_;
+ 	epub_chapter *ch = page->ch;
+ 
+-	return fz_load_html_links(ctx, page->html, page->number, ch->path);
++	fz_link *head = fz_load_html_links(ctx, page->html, page->number, ch->path), *link;
++	if (page->html->metadata.vertical)
++		for (link = head; link; link = link->next)
++			link->rect = fz_transform_rect(link->rect, cove_page_matrix(page->html));
++	return head;
+ }
+ 
+ static fz_bookmark
+@@ -645,6 +670,7 @@
+ 	fz_drop_outline(ctx, doc->outline);
+ 	fz_free(ctx, doc->dc_title);
+ 	fz_free(ctx, doc->dc_creator);
++	fz_free(ctx, doc->dc_language);
+ 	fz_drop_html(ctx, doc->most_recent_html);
+ 	fz_purge_stored_html(ctx, doc);
+ }
+@@ -681,6 +707,24 @@
+ 	return fz_cleanname(fz_urldecode(path));
+ }
+ 
++/* Both OPF properties and epub:type are whitespace-separated tokens. */
++static int
++epub_has_token(const char *value, const char *token)
++{
++	const char *space = " \t\r\n";
++	size_t len = strlen(token);
++	while (value && *value)
++	{
++		size_t n;
++		value += strspn(value, space);
++		n = strcspn(value, space);
++		if (n == len && !memcmp(value, token, len))
++			return 1;
++		value += n;
++	}
++	return 0;
++}
++
+ static const char *
+ rel_path_from_prop(fz_xml *manifest, const char *prop)
+ {
+@@ -691,7 +735,7 @@
+ 	while (item)
+ 	{
+ 		const char *id = fz_xml_att(item, "properties");
+-		if (id && !strcmp(id, prop))
++		if (epub_has_token(id, prop))
+ 			return fz_xml_att(item, "href");
+ 		item = fz_xml_find_next(item, "item");
+ 	}
+@@ -877,7 +921,9 @@
+ 		fz_dirname(base_uri, path, sizeof base_uri);
+ 		buf = fz_read_archive_entry(ctx, zip, path);
+ 		nav_doc = fz_parse_xml(ctx, buf, 0);
+-		nav = fz_xml_find_dfs(fz_xml_root(nav_doc), "nav", "epub:type", "toc");
++		nav = fz_xml_find_dfs(fz_xml_root(nav_doc), "nav", NULL, NULL);
++		while (nav && !epub_has_token(fz_xml_att(nav, "epub:type"), "toc"))
++			nav = fz_xml_find_next_dfs(nav, "nav", NULL, NULL);
+ 		if (nav)
+ 			doc->outline = epub_parse_nav_imp(ctx, doc, fz_xml_find_down(nav, "ol"), base_uri, 0);
+ 	}
+@@ -1056,6 +1102,26 @@
+ 	}
+ 
+ 	return fz_read_archive_entry(ctx, zip, "META-INF/container.xml");
++}
++
++/* An unavailable optional navigation resource must not hide the spine. */
++static void
++epub_try_outline(fz_context *ctx, epub_document *doc, const char *path, int nav)
++{
++	fz_try(ctx)
++	{
++		if (nav)
++			epub_parse_nav(ctx, doc, path);
++		else
++			epub_parse_ncx(ctx, doc, path);
++	}
++	fz_catch(ctx)
++	{
++		fz_rethrow_if(ctx, FZ_ERROR_SYSTEM);
++		fz_rethrow_if(ctx, FZ_ERROR_TRYLATER);
++		fz_rethrow_if(ctx, FZ_ERROR_ABORT);
++		fz_report_error(ctx);
++	}
+ }
+ 
+ static void
+@@ -1138,26 +1204,38 @@
+ 
+ 		package = fz_xml_find(fz_xml_root(content_opf), "package");
+ 		version = fz_xml_att(package, "version");
+-		if (!version || strcmp(version, "2.0"))
++		if (!version || (strcmp(version, "2.0") && strcmp(version, "3.0")))
+ 			fz_warn(ctx, "unknown epub version: %s", version ? version : "<none>");
+ 
+ 		metadata = fz_xml_find_down(package, "metadata");
+ 		if (metadata)
+ 		{
++			fz_xml *lang = fz_xml_find_down(metadata, "language");
++			while (lang)
++			{
++				const char *text = fz_xml_text(fz_xml_down(lang));
++				if (text && strlenish(text))
++				{
++					doc->dc_language = strdupish(ctx, text);
++					break;
++				}
++				lang = fz_xml_find_next(lang, "language");
++			}
+ 			doc->dc_title = Memento_label(find_metadata(ctx, metadata, "title"), "epub_title");
+ 			doc->dc_creator = Memento_label(find_metadata(ctx, metadata, "creator"), "epub_creator");
+ 		}
+ 
+ 		manifest = fz_xml_find_down(package, "manifest");
+ 		spine = fz_xml_find_down(package, "spine");
+-
+-		if (path_from_idref(ncx, manifest, base_uri, fz_xml_att(spine, "toc"), sizeof ncx))
++		doc->progression_rtl = spine && fz_xml_att_eq(spine, "page-progression-direction", "rtl");
++
++		/* Prefer the native TOC for each generation, then try the alternative. */
++		for (i = 0; i < 2 && !doc->outline; ++i)
+ 		{
+-			epub_parse_ncx(ctx, doc, ncx);
+-		}
+-		else if (path_from_prop(ncx, manifest, base_uri, "nav", sizeof(ncx)))
+-		{
+-			epub_parse_nav(ctx, doc, ncx);
++			int nav = version && !strcmp(version, "2.0") ? i : !i;
++			if (nav ? path_from_prop(ncx, manifest, base_uri, "nav", sizeof ncx)
++			        : path_from_idref(ncx, manifest, base_uri, fz_xml_att(spine, "toc"), sizeof ncx))
++				epub_try_outline(ctx, doc, ncx, nav);
+ 		}
+ 
+ 		// count number of chapters
+@@ -1304,6 +1382,12 @@
+ 	return (fz_document*)doc;
+ }
+ 
++int
++cove_epub_progression_rtl(fz_document *doc)
++{
++	return doc->make_bookmark == epub_make_bookmark && ((epub_document *)doc)->progression_rtl;
++}
++
+ static fz_document *
+ epub_open_document(fz_context *ctx, const fz_document_handler *handler, fz_stream *file, fz_stream *accel, fz_archive *dir, void *state)
+ {

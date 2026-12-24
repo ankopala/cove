@@ -198,7 +198,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
         reader.scrollBySmall(1)
         let expected = reader.readingPosition
         toggleBookmark(nil)
-        guard reader.bookmarks?[expected.page]?.position == expected else { return false }
+        guard reader.bookmarks?[expected.page]?.first?.position == expected else { return false }
         reader.close()
         guard windowControllers.isEmpty, expected.page == 6, expected.topY > 0,
               open(url: url), let reopened = windowControllers.first else { return false }
@@ -252,6 +252,17 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
                 exit(EXIT_FAILURE)
             }
 
+            controller.goBack(nil)
+            guard controller.currentPageForTesting == 0 else {
+                FileHandle.standardError.write(Data("Back from internal link failed.\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            controller.goForward(nil)
+            guard controller.currentPageForTesting == 2 else {
+                FileHandle.standardError.write(Data("Forward to internal link failed.\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+
             controller.rotateRight(nil)
             guard controller.selectFirstMatchForTesting("MuPDF"),
                   controller.selectedTextForTesting.trimmingCharacters(in: .whitespacesAndNewlines) == "MuPDF",
@@ -300,7 +311,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
             let initialGeneration = controller.renderGenerationForTesting
             let initialAnchor = controller.zoomAnchorForTesting()
             var iteration = 0
-            controller.beginPinchPreviewForTesting()
+            controller.pinchForTesting(.began)
 
             self.readerPinchTestTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) {
                 [weak self, weak controller] timer in
@@ -309,9 +320,10 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
                     exit(EXIT_FAILURE)
                 }
                 iteration += 1
-                controller.updatePinchPreviewForTesting(1 + CGFloat(iteration) * 0.01)
+                let factor = 1 + CGFloat(iteration) * 0.01
+                controller.pinchForTesting(.changed, delta: factor / (factor - 0.01) - 1)
 
-                guard controller.zoomForTesting == initialZoom,
+                guard abs(controller.zoomForTesting - initialZoom * factor) < 0.00001,
                       controller.renderGenerationForTesting == initialGeneration,
                       controller.hasVisiblePageImageForTesting else {
                     timer.invalidate()
@@ -322,7 +334,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
                 guard iteration >= 60 else { return }
                 timer.invalidate()
                 self.readerPinchTestTimer = nil
-                controller.endPinchPreviewForTesting()
+                controller.pinchForTesting(.ended)
 
                 let finalAnchor = controller.zoomAnchorForTesting()
                 let anchorError = abs(finalAnchor.unitX - initialAnchor.unitX)
@@ -345,15 +357,15 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
                     }
 
                     let zoomedInGeneration = controller.renderGenerationForTesting
-                    controller.beginPinchPreviewForTesting()
-                    controller.updatePinchPreviewForTesting(0.625)
+                    controller.pinchForTesting(.began)
+                    controller.pinchForTesting(.changed, delta: -0.375)
                     guard controller.renderGenerationForTesting == zoomedInGeneration,
                           controller.hasVisiblePageImageForTesting else {
                         FileHandle.standardError.write(Data("Zoom-out preview triggered a render or cleared images.\n".utf8))
                         exit(EXIT_FAILURE)
                     }
-                    controller.endPinchPreviewForTesting()
-                    guard controller.zoomForTesting == initialZoom,
+                    controller.pinchForTesting(.ended)
+                    guard abs(controller.zoomForTesting - initialZoom) < 0.00001,
                           controller.renderGenerationForTesting == zoomedInGeneration + 1,
                           controller.nativeMagnificationForTesting == 1 else {
                         FileHandle.standardError.write(Data("Zoom-out commit did not restore the initial zoom with one render.\n".utf8))
@@ -361,14 +373,22 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
                     }
 
                     let zoomedOutGeneration = controller.renderGenerationForTesting
-                    controller.beginPinchPreviewForTesting()
-                    controller.updatePinchPreviewForTesting(1.02)
-                    controller.endPinchPreviewForTesting()
-                    guard controller.renderGenerationForTesting == zoomedOutGeneration else {
+                    controller.pinchForTesting(.began)
+                    controller.pinchForTesting(.changed, delta: 0.02)
+                    controller.pinchForTesting(.ended)
+                    let precise = initialZoom * 1.02
+                    guard abs(controller.zoomForTesting - precise) < 0.00001,
+                          controller.renderGenerationForTesting == zoomedOutGeneration else {
                         FileHandle.standardError.write(Data("A sub-quantization pinch unexpectedly triggered a render.\n".utf8))
                         exit(EXIT_FAILURE)
                     }
 
+                    controller.pinchForTesting(.began)
+                    guard abs(controller.zoomForTesting - precise) < 0.00001 else { exit(EXIT_FAILURE) }
+                    controller.pinchForTesting(.changed, delta: 0.003)
+                    controller.pinchForTesting(.cancelled)
+                    guard abs(controller.zoomForTesting - precise * 1.003) < 0.00001,
+                          controller.nativeMagnificationForTesting == 1 else { exit(EXIT_FAILURE) }
                     print("Reader pinch stress test passed: 60 preview frames without rendering, one commit, anchor error \(String(format: "%.4f", anchorError)); zoom-out and sub-quantization cases passed.")
                     NSApp.terminate(nil)
                 }
@@ -527,7 +547,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
         }
         do {
             guard preferences.rememberPositions else { return }
-            try history?.savePositions(windowControllers.map { ($0.documentURL, $0.readingPosition) })
+            try history?.savePositions(windowControllers.map { ($0.documentURL, $0.persistentPosition) })
         } catch {
             NSLog("Cove could not save reading positions: %@", error.localizedDescription)
         }
@@ -617,18 +637,29 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
         dropView.openFile = { [weak self] url in
             self?.open(url: url)
         }
-        let label = NSTextField(labelWithString: "Cove\nDrop a document here, or press ⌘O")
-        label.alignment = .center
-        label.font = .systemFont(ofSize: 22, weight: .medium)
-        label.frame = NSRect(x: 40, y: 130, width: 480, height: 90)
-        label.autoresizingMask = [.width]
-        dropView.addSubview(label)
-
+        let icon = NSImageView(image: NSApp.applicationIconImage)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.setAccessibilityElement(false)
+        let title = NSTextField(labelWithString: "Cove")
+        title.font = .systemFont(ofSize: 24, weight: .semibold)
+        let hint = NSTextField(labelWithString: "Drop a document here or press ⌘O")
+        hint.textColor = .secondaryLabelColor
         let button = NSButton(title: "Open Document…", target: self, action: #selector(openPanel(_:)))
         button.bezelStyle = .rounded
-        button.frame = NSRect(x: 210, y: 70, width: 140, height: 32)
-        button.autoresizingMask = [.minXMargin, .maxXMargin]
-        dropView.addSubview(button)
+        let stack = NSStackView(views: [icon, title, hint, button])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 8
+        stack.setCustomSpacing(18, after: hint)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        dropView.addSubview(stack)
+        window.contentMinSize = NSSize(width: 320, height: 270)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 112),
+            icon.heightAnchor.constraint(equalTo: icon.widthAnchor),
+            stack.centerXAnchor.constraint(equalTo: dropView.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: dropView.centerYAnchor)
+        ])
 
         window.contentView = dropView
         window.makeKeyAndOrderFront(nil)
@@ -748,6 +779,27 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
         addViewItem(to: viewMenu, title: "Fit Width", action: #selector(fitWidth(_:)), key: "9")
         addViewItem(to: viewMenu, title: "Fit Page", action: #selector(fitPage(_:)), key: "8")
         viewMenu.addItem(.separator())
+        let pageSizes = NSMenu(title: "EPUB Page Size")
+        for rule in CoveEPUBPageSize.presets {
+            if rule == .a4 { pageSizes.addItem(.separator()) }
+            let item = pageSizes.addItem(withTitle: rule.title,
+                                         action: #selector(CoveWindowController.changeEPUBPageSize(_:)),
+                                         keyEquivalent: "")
+            item.representedObject = rule
+        }
+        pageSizes.addItem(withTitle: "Custom…", action: #selector(CoveWindowController.customEPUBPageSize(_:)),
+                          keyEquivalent: "")
+        viewMenu.addItem(withTitle: pageSizes.title, action: nil, keyEquivalent: "").submenu = pageSizes
+        for (title, styles) in CoveEPUBStyle.menus {
+            let menu = NSMenu(title: title)
+            for style in styles {
+                let item = menu.addItem(withTitle: style.title, action: #selector(CoveWindowController.changeEPUBStyle(_:)),
+                                        keyEquivalent: "")
+                item.representedObject = style
+            }
+            viewMenu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+        }
+        viewMenu.addItem(.separator())
         addViewItem(to: viewMenu, title: "Page Thumbnails", action: #selector(toggleThumbnails(_:)), key: "t", modifiers: [.command, .shift])
         addViewItem(to: viewMenu, title: "Table of Contents", action: #selector(toggleOutline(_:)), key: "d", modifiers: [.command, .shift])
         viewMenu.addItem(.separator())
@@ -787,6 +839,8 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Presentation", action: #selector(CoveWindowController.presentSlides(_:)),
                          keyEquivalent: "p").keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(withTitle: "Back", action: #selector(CoveWindowController.goBack(_:)), keyEquivalent: "[")
+        viewMenu.addItem(withTitle: "Forward", action: #selector(CoveWindowController.goForward(_:)), keyEquivalent: "]")
         viewMenu.addItem(withTitle: "Go to Page…", action: #selector(CoveWindowController.goToPage(_:)),
                          keyEquivalent: "l")
         viewMenu.addItem(withTitle: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
@@ -841,19 +895,31 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
             return
         }
         let page = reader.readingPosition.page
-        if marks[page] != nil {
-            toggle.title = "Remove Bookmark"
+        if let current = marks[page] {
+            toggle.title = current.count == 1 ? "Remove Bookmark" : "Remove Bookmark…"
             addViewItem(to: menu, title: "Rename Bookmark…", action: #selector(renameBookmark(_:)), key: "")
         }
         if !marks.isEmpty { menu.addItem(.separator()) }
         for index in marks.keys.sorted() {
-            guard let mark = marks[index] else { continue }
-            let item = menu.addItem(withTitle: mark.title, action: #selector(jumpToBookmark(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = reader.documentURL
-            item.tag = index
-            item.state = page == index ? .on : .off
+            guard let group = marks[index] else { continue }
+            for (offset, mark) in group.enumerated() {
+                let item = menu.addItem(withTitle: bookmarkTitle(group, at: offset),
+                                        action: #selector(jumpToBookmark(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = BookmarkTarget(url: reader.documentURL, saved: mark.saved)
+                item.state = page == index ? .on : .off
+            }
         }
+    }
+
+    private struct BookmarkTarget {
+        let url: URL
+        let saved: CoveBookmark
+    }
+
+    private func bookmarkTitle(_ group: [CoveBookmarkLocation], at index: Int) -> String {
+        let title = group[index].title
+        return group.count == 1 ? title : "\(title) (\(index + 1)/\(group.count))"
     }
 
     @objc private func openRecent(_ sender: NSMenuItem) {
@@ -866,49 +932,79 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
     }
 
     @objc private func toggleBookmark(_ sender: Any?) {
-        guard let reader = activeReader, let history else { return }
+        guard let reader = activeReader, let history, let marks = reader.bookmarks else { return }
         reader.stopAutoScroll()
+        if let group = marks[reader.readingPosition.page] {
+            chooseBookmark(group, in: reader, action: "Remove") { mark in
+                self.applyBookmarkEdit(.remove, to: mark.saved, in: reader)
+            }
+            return
+        }
         do {
-            try history.toggleBookmark(reader.readingPosition, for: reader.documentURL,
-                                       pageCount: Int(reader.coreDocument.pageCount))
+            try history.addBookmark(reader.persistentPosition, for: reader.documentURL,
+                                    pageCount: reader.coreDocument.pageCount, upgrade: reader.upgradeLegacyBookmark)
             reader.reloadBookmarks()
         } catch { NSApp.presentError(error) }
     }
 
+    private func chooseBookmark(_ group: [CoveBookmarkLocation], in reader: CoveWindowController,
+                                action: String, completion: @escaping (CoveBookmarkLocation) -> Void) {
+        guard let first = group.first, let window = reader.window else { return }
+        guard group.count > 1 else { completion(first); return }
+        let alert = NSAlert()
+        alert.messageText = "\(action) Bookmark"
+        alert.informativeText = "Several bookmarks are on this page. Choose one to \(action.lowercased())."
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26))
+        picker.addItems(withTitles: group.indices.map { bookmarkTitle(group, at: $0) })
+        alert.accessoryView = picker
+        alert.addButton(withTitle: action == "Remove" ? "Remove" : "Continue")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { result in
+            guard result == .alertFirstButtonReturn, group.indices.contains(picker.indexOfSelectedItem) else { return }
+            completion(group[picker.indexOfSelectedItem])
+        }
+    }
+
+    private func applyBookmarkEdit(_ edit: CoveReadingHistory.BookmarkEdit, to saved: CoveBookmark,
+                                   in reader: CoveWindowController) {
+        do {
+            try history?.editBookmark(saved, for: reader.documentURL, change: edit, upgrade: reader.upgradeLegacyBookmark)
+        } catch { NSApp.presentError(error) }
+        reader.reloadBookmarks()
+    }
+
     @objc private func jumpToBookmark(_ sender: NSMenuItem) {
-        guard let reader = activeReader, sender.representedObject as? URL == reader.documentURL,
-              let mark = reader.bookmarks?[sender.tag] else { return }
-        reader.restorePosition(mark.position)
+        guard let reader = activeReader, let target = sender.representedObject as? BookmarkTarget,
+              target.url == reader.documentURL,
+              let mark = reader.bookmarks?.values.joined().first(where: { $0.saved == target.saved }) else { return }
+        reader.jumpToBookmark(mark.position)
     }
 
     @objc private func renameBookmark(_ sender: Any?) {
-        guard let reader = activeReader, let window = reader.window, let history else { return }
+        guard let reader = activeReader, let window = reader.window,
+              let group = reader.bookmarks?[reader.readingPosition.page] else { return }
         reader.stopAutoScroll()
-        let url = reader.documentURL
-        let page = reader.readingPosition.page
-        guard let mark = reader.bookmarks?[page] else { return }
-        let alert = NSAlert()
-        alert.messageText = "Rename Bookmark"
-        let field = NSTextField(string: mark.name)
-        field.placeholderString = "Page \(page + 1)"
-        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        alert.beginSheetModal(for: window) { result in
-            guard result == .alertFirstButtonReturn else { return }
-            do {
-                try history.renameBookmark(page: page, for: url, name: field.stringValue)
-                reader.reloadBookmarks()
-            } catch { NSApp.presentError(error) }
+        chooseBookmark(group, in: reader, action: "Rename") { mark in
+            let alert = NSAlert()
+            alert.messageText = "Rename Bookmark"
+            let field = NSTextField(string: mark.saved.name)
+            field.placeholderString = "Page \(mark.position.page + 1)"
+            field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            alert.beginSheetModal(for: window) { result in
+                guard result == .alertFirstButtonReturn else { return }
+                self.applyBookmarkEdit(.rename(field.stringValue), to: mark.saved, in: reader)
+            }
+            field.selectText(nil)
         }
-        field.selectText(nil)
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggleBookmark(_:)) || item.action == #selector(renameBookmark(_:))
             || item.action == #selector(jumpToBookmark(_:)) {
-            return history != nil && activeReader?.window?.isKeyWindow == true
+            return history != nil && activeReader?.bookmarks != nil && activeReader?.window?.isKeyWindow == true
         }
         if item.action == #selector(toggleThumbnails(_:)) || item.action == #selector(toggleOutline(_:)) {
             let reader = activeReader

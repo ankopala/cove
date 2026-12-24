@@ -1,15 +1,45 @@
 import AppKit
 import CoveCore
 
+extension CoveReadingPosition {
+    func anchored(in document: CoveDocument, pageHeight: CGFloat) -> Self {
+        guard pageHeight > 0, isValid(pageCount: document.pageCount) else { return self }
+        let rect = (crop ?? .off).contentsRect
+        let fraction: CGFloat
+        switch rotation {
+        case 90: fraction = 1 - centerX
+        case 180: fraction = 1 - topY
+        case 270: fraction = centerX
+        default: fraction = topY
+        }
+        let target = document.epubAnchor(page: page, y: (rect.minY + rect.height * fraction) * pageHeight)
+        guard target.chapter >= 0 else { return self }
+        var result = self
+        result.epubAnchor = EPUBAnchor(chapter: target.chapter, offset: target.offset,
+                                       baseline: target.baseline / pageHeight)
+        return result
+    }
+
+    func resolved(in document: CoveDocument, pageHeight: (Int) -> CGFloat) -> Self {
+        guard let anchor = epubAnchor else { return self }
+        let target = document.resolveEPUB(chapter: anchor.chapter, offset: anchor.offset)
+        guard target.chapter >= 0 else { return self }
+        let height = pageHeight(target.page)
+        guard height > 0 else { return self }
+        return relocating(to: target.page, baseline: target.baseline / height)
+    }
+}
+
 final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearchFieldDelegate, NSMenuItemValidation {
-    let coreDocument: CoveDocument
+    private(set) var coreDocument: CoveDocument
 
     let documentURL: URL
+    private var navigation = CoveNavigationHistory()
     private let history: CoveReadingHistory?
-    private(set) var bookmarks: [Int: CoveBookmark]?
+    private(set) var bookmarks: [Int: [CoveBookmarkLocation]]?
     private var preferences = CovePreferences()
-    private let scheduler: CoveRenderScheduler
-    private let searchSession: CoveSearchSession
+    private var scheduler: CoveRenderScheduler
+    private var searchSession: CoveSearchSession
     private let pageCache = CovePageCache()
     private let scrollView = CoveScrollView(frame: .zero)
     private let dropView = CoveDropView(frame: .zero)
@@ -33,11 +63,13 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     private var activeSearchGeneration: UInt = 0
     private var searchScannedPages = 0
     private var searchFinished = false
+    private var scrollToFirstHit = true
     private var lastSearchQuery = ""
     private var lastResultPopupUpdate = Date.distantPast
     private var autoScroll = CoveAutoScroll()
     private var scrollTimer: Timer?
-    private var isPinchPreviewing = false
+    private var pinchAnchor: CoveZoomAnchor?
+    private var isPinchPreviewing: Bool { pinchAnchor != nil }
     private var isApplyingZoom = false
     private var renderGeneration: UInt = 0
     private var mode: CovePageLayout = .continuous
@@ -59,33 +91,22 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         let contentsScale: CGFloat
     }
 
-    private struct ZoomAnchor {
-        let pageIndex: Int
-        let unitX: CGFloat
-        let unitY: CGFloat
-        let viewportOffset: CGPoint
-    }
+    private let reflow = CoveEPUBReflow()
+    private var desiredLayout = CoveDefaultReflowLayout
+    private var lastViewportSize: CGSize = .zero
+    private var pageSizing = CoveEPUBPageSize.adaptiveWidth
+    private var appliedSizing = CoveEPUBPageSize.adaptiveWidth
 
     init(documentURL: URL, history: CoveReadingHistory?) throws {
         self.history = history
         self.documentURL = documentURL
-        let openedDocument = try CoveDocument(contentsOf: documentURL)
+        let pagination = try CovePagination(url: documentURL)
+        let openedDocument = pagination.document
         coreDocument = openedDocument
-        guard openedDocument.pageCount > 0 else {
-            throw NSError(
-                domain: "com.ankopala.cove.reader",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "The document has no pages."]
-            )
-        }
-        let sizes = try (0..<Int(openedDocument.pageCount)).map { index in
-            var error: NSError?
-            let size = openedDocument.pageSize(at: index, rotation: 0, error: &error)
-            if let error { throw error }
-            return size
-        }
-        scheduler = CoveRenderScheduler(documentURL: documentURL, workerCount: 2)
-        searchSession = CoveSearchSession(documentURL: documentURL)
+        let sizes = pagination.sizes
+        scheduler = CoveRenderScheduler(documentURL: documentURL, workerCount: 2,
+                                        reflowLayout: openedDocument.reflowLayout)
+        searchSession = CoveSearchSession(documentURL: documentURL, reflowLayout: openedDocument.reflowLayout)
 
         let window = CoveWindow(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
@@ -107,13 +128,8 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         dropView.openFile = { [weak self] url in
             self?.onOpenFile?(url)
         }
-        scrollView.magnificationBeganHandler = { [weak self] in
-            self?.beginPinchPreview()
-        }
-        scrollView.magnificationEndedHandler = { [weak self] event in
-            guard let self else { return }
-            let clipPoint = self.scrollView.contentView.convert(event.locationInWindow, from: nil)
-            self.finishPinchPreview(at: clipPoint)
+        scrollView.pinchHandler = { [weak self] phase, delta, point in
+            self?.handlePinch(phase: phase, delta: delta, at: point)
         }
         scrollView.copyHandler = { [weak self] in self?.copy(nil) }
         scrollView.selectAllHandler = { [weak self] in self?.selectAll(nil) }
@@ -190,6 +206,11 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             name: NSView.boundsDidChangeNotification,
             object: scrollView.contentView
         )
+        if isEPUB {
+            scrollView.contentView.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged(_:)),
+                                                   name: NSView.frameDidChangeNotification, object: scrollView.contentView)
+        }
         updateWindowTitle()
     }
 
@@ -240,8 +261,9 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     func reloadBookmarks() {
         guard let history else { return }
         do {
-            let marks = try history.bookmarks(for: documentURL, pageCount: Int(coreDocument.pageCount))
-            bookmarks = Dictionary(marks.map { ($0.position.page, $0) }, uniquingKeysWith: { first, _ in first })
+            let marks = try history.bookmarks(for: documentURL, pageCount: coreDocument.pageCount,
+                                              resolve: resolvePosition)
+            bookmarks = Dictionary(grouping: marks, by: { $0.position.page })
         } catch {
             bookmarks = nil
             NSLog("Cove could not load bookmarks: %@", error.localizedDescription)
@@ -250,25 +272,37 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     func start() {
-        started = true
+        defer {
+            started = true
+            fitEPUBToViewport()
+        }
         reloadBookmarks()
-        mode = preferences.layout
+        mode = preferences.layout == .facing && coreDocument.epubProgressionRTL ? .facingRTL : preferences.layout
         window?.makeFirstResponder(scrollView)
         window?.layoutIfNeeded()
         guard preferences.rememberPositions,
-              let saved = history?.position(for: documentURL, pageCount: Int(coreDocument.pageCount)) else {
+              let saved = history?.position(for: documentURL, pageCount: Int(coreDocument.pageCount), resolve: resolvePosition) else {
             zoom = fitScale(preferences.zoom, page: 0)
             layoutDocument()
             return
         }
+        if isEPUB, let rule = saved.epubPageSize {
+            if rule.fixedSize != nil || rule == .adaptivePage { pageSizing = rule }
+        }
         restorePosition(saved)
     }
 
-    func restorePosition(_ saved: CoveReadingPosition) {
+    func jumpToBookmark(_ saved: CoveReadingPosition) {
+        let source = readingPosition
+        restorePosition(saved)
+        navigation.record(from: source, to: readingPosition)
+    }
+
+    private func restorePosition(_ saved: CoveReadingPosition, focusReader: Bool = true) {
         guard saved.isValid(pageCount: Int(coreDocument.pageCount)) else { return }
         stopAutoScroll()
         clearTextSelection()
-        window?.makeFirstResponder(scrollView)
+        if focusReader { window?.makeFirstResponder(scrollView) }
         lastRequest = nil
         isApplyingZoom = true
         mode = saved.layout ?? .continuous
@@ -282,6 +316,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         scroll(to: saved.origin(in: frame, viewportWidth: scrollView.contentView.bounds.width))
         isApplyingZoom = false
         scheduleVisiblePages(force: true)
+        if focusReader { fitEPUBToViewport() }
     }
 
     var readingPosition: CoveReadingPosition {
@@ -294,10 +329,38 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
                                    frame: frame, viewport: viewport, layout: mode, crop: scrollView.readingView.crop)
     }
 
+    // Legacy bookmarks always describe A5 at 11 pt. Capture them before
+    // leaving that layout, without rewriting the user's file on a size change.
+    private var legacyAnchors: [(original: CoveReadingPosition, anchored: CoveReadingPosition)] = []
+
+    private func resolvePosition(_ position: CoveReadingPosition) -> CoveReadingPosition {
+        let source = legacyAnchors.first { $0.original == position }?.anchored ?? position
+        return source.resolved(in: coreDocument) { scrollView.readingView.basePageSizes[$0].height }
+    }
+
+    // Keep chapter scans off the scroll and resize paths.
+    var persistentPosition: CoveReadingPosition {
+        var position = anchorCurrentLayout(readingPosition)
+        if isEPUB { position.epubPageSize = pageSizing }
+        return position
+    }
+
+    func upgradeLegacyBookmark(_ position: CoveReadingPosition) -> CoveReadingPosition {
+        if let saved = legacyAnchors.first(where: { $0.original == position }) { return saved.anchored }
+        return usesDefaultLayout ? anchorCurrentLayout(position) : position
+    }
+
+    private func anchorCurrentLayout(_ position: CoveReadingPosition) -> CoveReadingPosition {
+        let sizes = scrollView.readingView.basePageSizes
+        guard documentURL.pathExtension.lowercased() == "epub", position.epubAnchor == nil,
+              sizes.indices.contains(position.page) else { return position }
+        return position.anchored(in: coreDocument, pageHeight: sizes[position.page].height)
+    }
+
     func saveReadingPosition() {
         guard preferences.rememberPositions else { return }
         do {
-            try history?.save(readingPosition, for: documentURL)
+            try history?.save(persistentPosition, for: documentURL)
         } catch {
             NSLog("Cove could not save reading position: %@", error.localizedDescription)
         }
@@ -358,9 +421,12 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         let visiblePages = scrollView.readingView.visiblePageIndices(in: visibleRect)
         guard !visiblePages.isEmpty else { return }
 
+        // Only bitmap resolution is bucketed. Page geometry always uses the
+        // exact display scale, including the first frame of the next gesture.
+        let renderZoom = CoveZoom.quantized(zoom)
         let signature = RequestSignature(
             pages: visiblePages,
-            zoom: zoom,
+            zoom: renderZoom,
             rotation: rotation,
             contentsScale: contentsScale
         )
@@ -396,7 +462,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         for page in candidates {
             let key = CoveRenderKey(
                 pageIndex: page,
-                zoom: zoom,
+                zoom: renderZoom,
                 rotation: rotation,
                 contentsScale: scale
             )
@@ -409,7 +475,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             let distance = Int(abs(frame.midY - visibleRect.midY))
             scheduler.requestPage(
                 at: page,
-                scale: zoom * scale,
+                scale: renderZoom * scale,
                 rotation: rotation,
                 generation: generation,
                 visiblePriority: visibleSet.contains(page),
@@ -447,73 +513,63 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     private func setZoom(_ newZoom: CGFloat) {
         stopAutoScroll()
         let clip = scrollView.contentView
-        applyZoom(newZoom, at: CGPoint(x: clip.bounds.midX, y: clip.bounds.midY))
+        let center = CGPoint(x: clip.bounds.midX, y: clip.bounds.midY)
+        pinchAnchor = nil
+        applyZoom(CoveZoom.quantized(newZoom), anchor: makeZoomAnchor(at: center))
+        scheduleVisiblePages(force: false)
     }
 
-    private func beginPinchPreview() {
-        isPinchPreviewing = true
-    }
-
-    private func finishPinchPreview(at clipPoint: CGPoint) {
-        let target = zoom * scrollView.magnification
-        applyZoom(target, at: clipPoint)
-    }
-
-    private func applyZoom(_ newZoom: CGFloat, at clipPoint: CGPoint) {
-        let quantized = CoveZoom.quantized(newZoom)
-        let zoomChanged = abs(quantized - zoom) > 0.0001
-        let nativeMagnificationChanged = abs(scrollView.magnification - 1) > 0.0001
-        isPinchPreviewing = false
-        guard zoomChanged || nativeMagnificationChanged else { return }
-
-        let anchor = makeZoomAnchor(at: clipPoint)
-        isApplyingZoom = true
-        scrollView.magnification = 1
-        zoom = quantized
-        if zoomChanged {
-            lastRequest = nil
+    private func handlePinch(phase: NSEvent.Phase, delta: CGFloat, at point: CGPoint) {
+        guard started, presentation == nil, !phase.contains(.mayBegin) else { return }
+        let cancelled = phase.contains(.cancelled)
+        let ending = cancelled || phase.contains(.ended) || phase.isEmpty
+        if phase.contains(.began) || pinchAnchor == nil {
+            guard !cancelled, !phase.contains(.ended) else { return }
+            stopAutoScroll()
+            reflow.cancel()
+            pinchAnchor = makeZoomAnchor(at: point)
         }
+        if !cancelled, let anchor = pinchAnchor {
+            applyZoom(CoveZoom.pinched(zoom, delta: delta), anchor: anchor)
+        }
+        if ending { finishPinchPreview() }
+    }
+
+    private func finishPinchPreview() {
+        guard pinchAnchor != nil else { return }
+        pinchAnchor = nil
+        scheduleVisiblePages(force: false)
+        requestReflow()
+    }
+
+    private func applyZoom(_ target: CGFloat, anchor: CoveZoomAnchor) {
+        guard target != zoom else { return }
+        isApplyingZoom = true
+        defer { isApplyingZoom = false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        zoom = target
         layoutDocument(scheduleRender: false)
         restoreZoomAnchor(anchor)
-        isApplyingZoom = false
-        scheduleVisiblePages(force: zoomChanged)
+        if searchMatchesByPage.isEmpty { updateTextSelectionOverlay() }
+        else { updateHighlightOverlays() }
+        CATransaction.commit()
     }
 
-    private func makeZoomAnchor(at clipPoint: CGPoint) -> ZoomAnchor {
+    private func makeZoomAnchor(at clipPoint: CGPoint) -> CoveZoomAnchor {
         let clip = scrollView.contentView
         let documentPoint = scrollView.readingView.convert(clipPoint, from: clip)
         let pageViews = scrollView.readingView.pageViews
         let pageIndex = pageViews.first(where: { !$0.isHidden && $0.frame.contains(documentPoint) })?.pageIndex
             ?? currentPageIndex()
         let pageFrame = scrollView.readingView.pageFrame(at: pageIndex)
-        let unitX = pageFrame.width > 0
-            ? min(1, max(0, (documentPoint.x - pageFrame.minX) / pageFrame.width))
-            : 0.5
-        let unitY = pageFrame.height > 0
-            ? min(1, max(0, (documentPoint.y - pageFrame.minY) / pageFrame.height))
-            : 0.5
-        return ZoomAnchor(
-            pageIndex: pageIndex,
-            unitX: unitX,
-            unitY: unitY,
-            viewportOffset: CGPoint(
-                x: (clipPoint.x - clip.bounds.origin.x) * scrollView.magnification,
-                y: (clipPoint.y - clip.bounds.origin.y) * scrollView.magnification
-            )
-        )
+        return CoveZoomAnchor(pageIndex: pageIndex, frame: pageFrame, point: documentPoint,
+                              viewportOffset: CGPoint(x: clipPoint.x - clip.bounds.minX,
+                                                      y: clipPoint.y - clip.bounds.minY))
     }
 
-    private func restoreZoomAnchor(_ anchor: ZoomAnchor) {
-        let pageFrame = scrollView.readingView.pageFrame(at: anchor.pageIndex)
-        let documentPoint = CGPoint(
-            x: pageFrame.minX + pageFrame.width * anchor.unitX,
-            y: pageFrame.minY + pageFrame.height * anchor.unitY
-        )
-        let requestedOrigin = CGPoint(
-            x: documentPoint.x - anchor.viewportOffset.x,
-            y: documentPoint.y - anchor.viewportOffset.y
-        )
-        scroll(to: requestedOrigin)
+    private func restoreZoomAnchor(_ anchor: CoveZoomAnchor) {
+        scroll(to: anchor.origin(in: scrollView.readingView.pageFrame(at: anchor.pageIndex)))
     }
 
     @objc func zoomIn(_ sender: Any?) {
@@ -571,7 +627,9 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         stopAutoScroll()
         guard let screen = window?.screen, presentation == nil else { return }
         let surface = CovePresentationView(frame: screen.frame)
+        surface.rtl = epubRTL ?? false
         guard surface.present(on: screen) else { return }
+        reflow.cancel()
         presentation = surface
         var page = currentPageIndex()
         surface.move = { [weak self] delta in
@@ -589,6 +647,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             if page != self.currentPageIndex() { self.scrollToPage(page) }
             else { self.scheduleVisiblePages(force: true) }
             self.window?.makeKeyAndOrderFront(nil)
+            self.fitEPUBToViewport()
         }
         renderSlide(page)
     }
@@ -609,7 +668,197 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         }
     }
 
+    private var canNavigate: Bool { presentation == nil && !isPinchPreviewing }
+
+    @objc func goBack(_ sender: Any?) {
+        guard canNavigate, let previous = navigation.goBack(from: readingPosition) else { return }
+        restorePosition(previous)
+    }
+
+    @objc func goForward(_ sender: Any?) {
+        guard canNavigate, let next = navigation.goForward(from: readingPosition) else { return }
+        restorePosition(next)
+    }
+
+    private var isEPUB: Bool { documentURL.pathExtension.lowercased() == "epub" }
+    private var usesDefaultLayout: Bool { coreDocument.reflowLayout.matches(CoveDefaultReflowLayout) }
+    private var epubRTL: Bool? {
+        isEPUB ? mode.progressionRTL(bookRTL: coreDocument.epubProgressionRTL) : nil
+    }
+    private var canReflow: Bool { started && isEPUB && canNavigate && window?.attachedSheet == nil }
+
+    @objc private func viewportChanged(_ notification: Notification) {
+        let viewport = scrollView.contentView.frame.size
+        guard started, pageSizing.fixedSize == nil,
+              viewport.width != lastViewportSize.width ||
+              (pageSizing == .adaptivePage && viewport.height != lastViewportSize.height) else { return }
+        fitEPUBToViewport()
+    }
+
+    private func fitEPUBToViewport(delay: TimeInterval = 0.18) {
+        guard started, isEPUB, !isPinchPreviewing else { return }
+        lastViewportSize = scrollView.contentView.frame.size
+        let reader = scrollView.readingView
+        if rotation % 180 != 0 && pageSizing.fixedSize == nil {
+            desiredLayout.pageSize = coreDocument.reflowLayout.pageSize
+        }
+        desiredLayout = desiredLayout.sized(pageSizing, viewport: lastViewportSize, zoom: zoom,
+                                            margin: reader.margin, gap: reader.gutter, spread: mode.isSpread,
+                                            crop: reader.crop, rotation: rotation)
+        requestReflow(delay: delay)
+    }
+
+    private func applyPageSize(_ rule: CoveEPUBPageSize) {
+        stopAutoScroll()
+        pageSizing = rule
+        fitEPUBToViewport(delay: 0)
+    }
+
+    @objc func changeEPUBPageSize(_ sender: NSMenuItem) {
+        guard canReflow, let rule = sender.representedObject as? CoveEPUBPageSize else { return }
+        applyPageSize(rule)
+    }
+
+    @objc func customEPUBPageSize(_ sender: NSMenuItem) {
+        guard canReflow, let window else { return }
+        stopAutoScroll()
+        let alert = NSAlert()
+        alert.messageText = "Custom EPUB Page Size"
+        alert.informativeText = "Enter whole numbers from 100 to 4096 pt. The page size stays fixed when you resize the window."
+        let fields = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 62))
+        func field(_ name: String, value: CGFloat, y: CGFloat) -> NSTextField {
+            let label = NSTextField(labelWithString: name)
+            label.frame = NSRect(x: 0, y: y + 3, width: 90, height: 18)
+            fields.addSubview(label)
+            let input = NSTextField(string: String(Int(value.rounded())))
+            input.frame = NSRect(x: 92, y: y, width: 164, height: 24)
+            input.setAccessibilityLabel(name)
+            fields.addSubview(input)
+            return input
+        }
+        let width = field("Width (pt)", value: desiredLayout.pageSize.width, y: 36)
+        let height = field("Height (pt)", value: desiredLayout.pageSize.height, y: 2)
+        width.nextKeyView = height
+        alert.accessoryView = fields
+        let apply = alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = width
+        let observers = [width, height].map { field in
+            NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification,
+                                                   object: field, queue: .main) { _ in
+                apply.isEnabled = CoveEPUBPageSize.parse(width: width.stringValue, height: height.stringValue) != nil
+            }
+        }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            for observer in observers { NotificationCenter.default.removeObserver(observer) }
+            guard let self, self.started, response == .alertFirstButtonReturn,
+                  let rule = CoveEPUBPageSize.parse(width: width.stringValue, height: height.stringValue) else { return }
+            self.applyPageSize(rule)
+        }
+    }
+
+    @objc func changeEPUBStyle(_ sender: NSMenuItem) {
+        guard canReflow, let style = sender.representedObject as? CoveEPUBStyle else { return }
+        desiredLayout = style.applied(to: desiredLayout)
+        requestReflow(delay: 0)
+    }
+
+    private func requestReflow(delay: TimeInterval = 0.18) {
+        guard canReflow else {
+            reflow.cancel()
+            return
+        }
+        if desiredLayout.matches(coreDocument.reflowLayout) { appliedSizing = pageSizing }
+        reflow.request(url: documentURL, current: coreDocument.reflowLayout, target: desiredLayout,
+                       delay: delay) { [weak self] result in
+            guard let self, self.canReflow else { return }
+            switch result {
+            case .success(let pagination):
+                self.appliedSizing = self.pageSizing
+                self.installPagination(pagination)
+            case .failure(let error):
+                let styleChanged = !self.desiredLayout.matchesStyle(self.coreDocument.reflowLayout)
+                    || self.pageSizing != self.appliedSizing
+                self.pageSizing = self.appliedSizing
+                self.desiredLayout = self.coreDocument.reflowLayout
+                if styleChanged { NSApp.presentError(error) }
+                else { NSLog("Cove could not resize EPUB: %@", error.localizedDescription) }
+            }
+        }
+    }
+
+    private func installPagination(_ pagination: CovePagination) {
+        let replacement = pagination.document
+        let sizes = pagination.sizes
+        let layout = replacement.reflowLayout
+        // Capture the latest viewport after preparation, including intervening scrolls.
+        func relocate(_ position: CoveReadingPosition) -> CoveReadingPosition {
+            anchorCurrentLayout(position).resolved(in: replacement) { sizes[$0].height }
+                .clamped(toPageCount: sizes.count)
+        }
+        let target = relocate(readingPosition)
+        navigation = navigation.remapped(relocate)
+        if usesDefaultLayout {
+            legacyAnchors.removeAll()
+            if let bookmarks {
+                for mark in bookmarks.values.joined() where mark.saved.position.epubAnchor == nil {
+                    let old = mark.saved.position
+                    legacyAnchors.append((old, anchorCurrentLayout(old)))
+                }
+            }
+        }
+
+        stopAutoScroll()
+        isApplyingZoom = true
+        clearTextSelection()
+        searchDebounceWorkItem?.cancel()
+        searchSession.invalidate()
+        scheduler.invalidate()
+        activeSearchGeneration = 0
+        lastSearchQuery = ""
+        resetSearchResults()
+        pageCache.removeAll()
+        linksByPage.removeAll()
+        pageBoundsByPage.removeAll()
+        let hadThumbnails = thumbnails != nil
+        thumbnails?.removeFromSuperview()
+        thumbnails = nil
+        coreDocument = replacement
+        scheduler = CoveRenderScheduler(documentURL: documentURL, workerCount: 2, reflowLayout: layout)
+        searchSession = CoveSearchSession(documentURL: documentURL, reflowLayout: layout)
+        scrollView.readingView.configure(basePageSizes: sizes)
+        restorePosition(target, focusReader: false)
+        reloadBookmarks()
+        if hadThumbnails {
+            let view = makeThumbnails()
+            thumbnails = view
+            view.frame = sidebar.bounds
+            view.autoresizingMask = [.width, .height]
+            sidebar.addSubview(view)
+            updateWindowTitle()
+        }
+        if !searchBar.isHidden { startSearch(scrollToFirst: false) }
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(changeEPUBPageSize(_:)) {
+            guard let rule = menuItem.representedObject as? CoveEPUBPageSize else { return false }
+            menuItem.state = isEPUB && rule == pageSizing ? .on : .off
+            return canReflow
+        }
+        if menuItem.action == #selector(customEPUBPageSize(_:)) {
+            let custom = isEPUB && !CoveEPUBPageSize.presets.contains(pageSizing)
+            menuItem.title = custom ? pageSizing.title : "Custom…"
+            menuItem.state = custom ? .on : .off
+            return canReflow
+        }
+        if menuItem.action == #selector(changeEPUBStyle(_:)) {
+            guard let style = menuItem.representedObject as? CoveEPUBStyle else { return false }
+            menuItem.state = canReflow && style.applied(to: desiredLayout).matches(desiredLayout) ? .on : .off
+            return canReflow
+        }
+        if menuItem.action == #selector(goBack(_:)) { return canNavigate && navigation.canGoBack }
+        if menuItem.action == #selector(goForward(_:)) { return canNavigate && navigation.canGoForward }
         if menuItem.action == #selector(toggleAutoScroll(_:)) {
             menuItem.title = scrollTimer == nil ? "Start Auto Scroll" : "Stop Auto Scroll"
             return presentation == nil && !isPinchPreviewing
@@ -620,8 +869,9 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         if menuItem.action == #selector(changeCrop(_:)) {
             menuItem.state = menuItem.tag == scrollView.readingView.crop.rawValue ? .on : .off
         }
-        if menuItem.action == #selector(changeLayout(_:)) {
-            menuItem.state = (menuItem.representedObject as? String) == mode.rawValue ? .on : .off
+        if menuItem.action == #selector(changeLayout(_:)), let layout = menuLayout(menuItem) {
+            menuItem.title = layout == .facing && coreDocument.epubProgressionRTL ? "Two Pages (LTR)" : layout.title
+            menuItem.state = layout == mode ? .on : .off
         }
         return true
     }
@@ -641,6 +891,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         guard old.width > 0, old.height > 0 else { return }
         let top = (viewport.minY - old.minY) / old.height
         reader.crop = crop
+        defer { fitEPUBToViewport() }
         updateSearchStatus()
         zoom = fitScale(mode == .continuous ? .fitWidth : .fitPage, page: page)
         lastRequest = nil
@@ -654,10 +905,13 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         scheduleVisiblePages(force: true)
     }
 
+    private func menuLayout(_ item: NSMenuItem) -> CovePageLayout? {
+        guard let raw = item.representedObject as? String else { return nil }
+        return CovePageLayout(rawValue: raw)?.menuLayout(bookRTL: coreDocument.epubProgressionRTL)
+    }
+
     @objc func changeLayout(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let next = CovePageLayout(rawValue: raw) else { return }
-        setLayout(next)
+        if let next = menuLayout(sender) { setLayout(next) }
     }
 
     func setLayout(_ next: CovePageLayout) {
@@ -666,6 +920,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         let page = currentPageIndex()
         clearTextSelection()
         mode = next
+        defer { fitEPUBToViewport() }
         focusedPage = page
         zoom = fitScale(next == .continuous ? .fitWidth : .fitPage, page: page)
         lastRequest = nil
@@ -697,6 +952,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         rotation = (rotation + 270) % 360
         reloadImages()
         scrollToPage(page)
+        fitEPUBToViewport()
     }
 
     @objc func rotateRight(_ sender: Any?) {
@@ -705,6 +961,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         rotation = (rotation + 90) % 360
         reloadImages()
         scrollToPage(page)
+        fitEPUBToViewport()
     }
 
     private func currentPageIndex() -> Int {
@@ -741,7 +998,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             flags: event.modifierFlags, reading: reading && !equivalent,
             hasTabs: (window.tabbedWindows?.count ?? 0) > 1,
             searchVisible: !searchBar.isHidden, fullScreen: window.styleMask.contains(.fullScreen),
-            scrolling: scrollTimer != nil
+            scrolling: scrollTimer != nil, epubRTL: epubRTL
         ) else { return false }
         switch action {
         case .toggleScroll, .adjustScroll: break
@@ -840,7 +1097,10 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             NotificationCenter.default.removeObserver(observer)
             guard let self, response == .alertFirstButtonReturn,
                   let index = CoveKeyHandler.pageIndex(field.stringValue, count: count) else { return }
+            self.stopAutoScroll()
+            let source = self.readingPosition
             self.scrollToPage(index)
+            self.navigation.record(from: source, to: self.readingPosition)
             self.window?.makeFirstResponder(self.scrollView)
         }
         field.selectText(nil)
@@ -905,12 +1165,17 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             showSidebar(nil)
             return
         }
-        let view = CoveThumbnailView(url: documentURL, sizes: scrollView.readingView.basePageSizes)
+        showSidebar(makeThumbnails())
+    }
+
+    private func makeThumbnails() -> CoveThumbnailView {
+        let view = CoveThumbnailView(url: documentURL, sizes: scrollView.readingView.basePageSizes,
+                                     reflowLayout: coreDocument.reflowLayout)
         view.onSelect = { [weak self] page in
             self?.stopAutoScroll()
             self?.scrollToPage(page)
         }
-        showSidebar(view)
+        return view
     }
 
     private func showSidebar(_ content: NSView?) {
@@ -1014,6 +1279,9 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             }
             let pageIndex = destination.pageIndex
             guard pageIndex >= 0, pageIndex < coreDocument.pageCount else { return }
+            stopAutoScroll()
+            let source = readingPosition
+            defer { navigation.record(from: source, to: readingPosition) }
             revealPage(pageIndex)
             clearTextSelection()
             guard destination.hasPosition, let bounds = pageBounds(for: pageIndex) else {
@@ -1212,7 +1480,8 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         selectSearchResult(at: index, scrollIntoView: true)
     }
 
-    private func startSearch() {
+    private func startSearch(scrollToFirst: Bool = true) {
+        scrollToFirstHit = scrollToFirst
         searchDebounceWorkItem?.cancel()
         let query = searchBar.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
@@ -1256,7 +1525,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
                 rebuildResultPopup()
             }
             if hadNoResults {
-                selectSearchResult(at: 0, scrollIntoView: true)
+                selectSearchResult(at: 0, scrollIntoView: scrollToFirstHit)
             }
         }
         updateHighlightOverlays()
@@ -1362,7 +1631,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     private func updateHighlightOverlays() {
-        loadLinksIfNeeded()
+        if !isPinchPreviewing { loadLinksIfNeeded() }
         updateTextSelectionOverlay()
         let visibleRect = scrollView.readingView.visibleRect
         for view in scrollView.readingView.pageViews {
@@ -1404,17 +1673,9 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         }
     }
 
-    func beginPinchPreviewForTesting() {
-        beginPinchPreview()
-    }
-
-    func updatePinchPreviewForTesting(_ magnification: CGFloat) {
-        scrollView.magnification = magnification
-    }
-
-    func endPinchPreviewForTesting() {
+    func pinchForTesting(_ phase: NSEvent.Phase, delta: CGFloat = 0) {
         let clip = scrollView.contentView
-        finishPinchPreview(at: CGPoint(x: clip.bounds.midX, y: clip.bounds.midY))
+        scrollView.pinchHandler?(phase, delta, CGPoint(x: clip.bounds.midX, y: clip.bounds.midY))
     }
 
     func zoomAnchorForTesting() -> (pageIndex: Int, unitX: CGFloat, unitY: CGFloat) {
@@ -1520,6 +1781,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        finishPinchPreview()
         stopAutoScroll()
     }
 
@@ -1532,7 +1794,13 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         reloadImages()
     }
 
+    func windowDidEndSheet(_ notification: Notification) {
+        requestReflow()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        started = false
+        reflow.cancel()
         stopAutoScroll()
         thumbnails?.removeFromSuperview()
         thumbnails = nil

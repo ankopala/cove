@@ -1,10 +1,59 @@
 import CoreGraphics
 import Foundation
 
+// A book remembers the sizing rule, never the last viewport's dimensions.
+enum CoveEPUBPageSize: Equatable, Codable {
+    case adaptiveWidth, adaptivePage, a4, a5, a6
+    case custom(width: Int, height: Int)
+
+    static let presets: [Self] = [.adaptiveWidth, .adaptivePage, .a4, .a5, .a6]
+    static let range = 100...4096
+
+    static func parse(width: String, height: String) -> Self? {
+        guard let w = Int(width.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let h = Int(height.trimmingCharacters(in: .whitespacesAndNewlines)),
+              range.contains(w), range.contains(h) else { return nil }
+        return .custom(width: w, height: h)
+    }
+
+    var fixedSize: CGSize? {
+        switch self {
+        case .adaptiveWidth, .adaptivePage: return nil
+        case .a4: return CGSize(width: 595, height: 842)
+        case .a5: return CGSize(width: 420, height: 595)
+        case .a6: return CGSize(width: 298, height: 420)
+        case let .custom(w, h):
+            guard Self.range.contains(w), Self.range.contains(h) else { return nil }
+            return CGSize(width: w, height: h)
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .adaptiveWidth: return "Adaptive Width"
+        case .adaptivePage: return "Adaptive Width & Height"
+        case .a4: return "A4 (595 × 842 pt)"
+        case .a5: return "A5 (420 × 595 pt)"
+        case .a6: return "A6 (298 × 420 pt)"
+        case let .custom(w, h): return "Custom (\(w) × \(h) pt)…"
+        }
+    }
+}
+
 enum CovePageLayout: String, CaseIterable, Codable {
     case continuous, single, facing, facingRTL
 
     var isSpread: Bool { self == .facing || self == .facingRTL }
+
+    // Menu slots are relative to the book. Stored layouts are already physical.
+    func menuLayout(bookRTL: Bool) -> Self {
+        guard bookRTL, isSpread else { return self }
+        return self == .facing ? .facingRTL : .facing
+    }
+
+    func progressionRTL(bookRTL: Bool) -> Bool {
+        isSpread ? self == .facingRTL : bookRTL
+    }
 
     var title: String {
         switch self {
@@ -57,6 +106,27 @@ enum CovePageLayout: String, CaseIterable, Codable {
             return frame
         }
         return (canvas, frames)
+    }
+}
+
+// Capture once per gesture. Repeatedly anchoring to rounded scroll positions
+// accumulates drift. Points in a margin or gutter must not snap to a page edge.
+struct CoveZoomAnchor {
+    let pageIndex: Int
+    let unitX: CGFloat
+    let unitY: CGFloat
+    let viewportOffset: CGPoint
+
+    init(pageIndex: Int, frame: CGRect, point: CGPoint, viewportOffset: CGPoint) {
+        self.pageIndex = pageIndex
+        self.viewportOffset = viewportOffset
+        unitX = frame.width > 0 ? (point.x - frame.minX) / frame.width : 0.5
+        unitY = frame.height > 0 ? (point.y - frame.minY) / frame.height : 0.5
+    }
+
+    func origin(in frame: CGRect) -> CGPoint {
+        CGPoint(x: frame.minX + frame.width * unitX - viewportOffset.x,
+                y: frame.minY + frame.height * unitY - viewportOffset.y)
     }
 }
 

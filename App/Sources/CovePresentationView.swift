@@ -2,6 +2,7 @@ import AppKit
 
 // A separate full-screen surface leaves the tab group and reader UI intact.
 final class CovePresentationView: NSView {
+    var rtl = false
     var move: ((Int) -> Void)?
     var finish: (() -> Void)?
     override var acceptsFirstResponder: Bool { true }
@@ -28,7 +29,7 @@ final class CovePresentationView: NSView {
     override func keyDown(with event: NSEvent) {
         switch CoveKeyHandler.presentationKey(code: event.keyCode,
                                                characters: event.charactersIgnoringModifiers,
-                                               flags: event.modifierFlags) {
+                                               flags: event.modifierFlags, rtl: rtl) {
         case .exit: finish?()
         case .next: move?(1)
         case .previous: move?(-1)

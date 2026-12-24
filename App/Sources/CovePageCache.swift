@@ -19,10 +19,19 @@ enum CoveZoom {
     static let minimum: CGFloat = step
     static let maximum: CGFloat = 8
 
-    static func quantized(_ value: CGFloat) -> CGFloat {
+    static func clamped(_ value: CGFloat) -> CGFloat {
         guard value.isFinite else { return 1 }
-        let clamped = min(maximum, max(minimum, value))
-        return (clamped / step).rounded() * step
+        return min(maximum, max(minimum, value))
+    }
+
+    static func quantized(_ value: CGFloat) -> CGFloat {
+        (clamped(value) / step).rounded() * step
+    }
+
+    // NSEvent.magnification is a delta from the preceding event.
+    static func pinched(_ current: CGFloat, delta: CGFloat) -> CGFloat {
+        guard delta.isFinite else { return current }
+        return clamped(current * (1 + delta))
     }
 }
 

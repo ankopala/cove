@@ -1,0 +1,22 @@
+--- a/source/html/css-parse.c
++++ b/source/html/css-parse.c
+@@ -189,7 +189,19 @@
+ 
+ static fz_css_property *fz_new_css_property(fz_context *ctx, fz_pool *pool, const char *name, fz_css_value *value, int spec)
+ {
++	static struct css_property_info ruby = { "ruby-position", PRO_RUBY_POSITION };
++	static struct css_property_info combine = { "text-combine-upright", PRO_TEXT_COMBINE_UPRIGHT };
++	static struct css_property_info writing_mode = { "writing-mode", PRO_WRITING_MODE };
+ 	struct css_property_info *info = css_property_lookup(name, strlen(name));
++	if (!fz_strcasecmp(name, "writing-mode") || !fz_strcasecmp(name, "-epub-writing-mode") ||
++		!fz_strcasecmp(name, "-webkit-writing-mode"))
++		info = &writing_mode;
++	else if (!fz_strcasecmp(name, "text-combine-upright") || !fz_strcasecmp(name, "-epub-text-combine") ||
++		!fz_strcasecmp(name, "-webkit-text-combine"))
++		info = &combine;
++	else if (!fz_strcasecmp(name, "ruby-position") || !fz_strcasecmp(name, "-epub-ruby-position") ||
++		!fz_strcasecmp(name, "-webkit-ruby-position"))
++		info = &ruby;
+ 	if (info)
+ 	{
+ 		fz_css_property *prop = fz_pool_alloc(ctx, pool, sizeof *prop);

@@ -15,7 +15,9 @@ typedef void (^CoveSearchCompletion)(NSUInteger generation,
 // Starting a new search invalidates every earlier generation.
 @interface CoveSearchSession : NSObject
 
-- (instancetype)initWithDocumentURL:(NSURL *)url NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithDocumentURL:(NSURL *)url;
+- (instancetype)initWithDocumentURL:(NSURL *)url
+                       reflowLayout:(CoveReflowLayout)layout NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 

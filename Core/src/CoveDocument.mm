@@ -15,6 +15,10 @@
 extern "C" BOOL CovePrepareBundledFonts(void);
 #endif
 
+const CoveReflowLayout CoveDefaultReflowLayout = {
+    { FZ_LAYOUT_A5_W, FZ_LAYOUT_A5_H }, FZ_LAYOUT_A5_EM, 0, 0, -1
+};
+
 NSErrorDomain const CoveDocumentErrorDomain = @"com.ankopala.cove.document";
 
 // Each document, render worker and search worker has its own MuPDF store.
@@ -32,7 +36,17 @@ static const fz_locks_context CoveMuPDFLocks = {
 
 // No Objective-C objects with ARC-managed lifetimes are created inside this
 // function. MuPDF's fz_try/fz_catch longjmp must never cross an ARC/Swift frame.
+extern "C" int cove_epub_progression_rtl(fz_document *);
+struct cove_labels;
+extern "C" cove_labels *cove_page_labels(fz_context *, fz_page *, fz_stext_page *, int selecting);
+extern "C" fz_point cove_label_point(cove_labels *, fz_point);
+extern "C" int cove_label_quads(cove_labels *, fz_quad, fz_quad **);
+extern "C" fz_stext_page *cove_page_text(fz_context *, fz_page *, fz_matrix *);
+extern "C" void cove_epub_prepare_search(fz_context *, fz_page *, fz_stext_page *);
+extern "C" int cove_epub_anchor(fz_context *, fz_document *, int *, int64_t *, int *, float *);
+
 static BOOL CoveOpenDocument(const char *path,
+                             CoveReflowLayout layout,
                              fz_context **contextOut,
                              fz_document **documentOut,
                              NSInteger *pageCountOut,
@@ -64,7 +78,26 @@ static BOOL CoveOpenDocument(const char *path,
         // Keep page indices identical across the window, render and search
         // contexts, including after a resize or a reading-history restore.
         if (fz_is_document_reflowable(context, document)) {
-            fz_layout_document(context, document, FZ_LAYOUT_A5_W, FZ_LAYOUT_A5_H, FZ_LAYOUT_A5_EM);
+            if (layout.lineHeightPercent || layout.pageMarginPoints || layout.firstLineIndentEm >= 0) {
+                // Keep publisher styles enabled. Integer CSS values are locale independent.
+                char css[256] = {};
+                size_t used = 0;
+                if (layout.pageMarginPoints) {
+                    used = snprintf(css, sizeof(css), "@page { margin: %ldpt !important; }",
+                                    (long)layout.pageMarginPoints);
+                }
+                if (layout.lineHeightPercent) {
+                    used += snprintf(css + used, sizeof(css) - used,
+                                     "body, div, p, li, blockquote, dt, dd { line-height: %ld%% !important; }",
+                                     (long)layout.lineHeightPercent);
+                }
+                if (layout.firstLineIndentEm >= 0) {
+                    snprintf(css + used, sizeof(css) - used, "p { text-indent: %ldem !important; }",
+                             (long)layout.firstLineIndentEm);
+                }
+                fz_style_document(context, document, 1, css);
+            }
+            fz_layout_document(context, document, layout.pageSize.width, layout.pageSize.height, layout.fontSize);
         }
         pageCount = fz_count_pages(context, document);
     }
@@ -203,16 +236,15 @@ typedef struct
 {
     fz_quad *quads;
     int *hitMarks;
+    cove_labels *labels;
     int quadCount;
     int quadCapacity;
     int hitCount;
     int allocationFailed;
 } CoveSearchBuffer;
 
-static int CoveCollectSearchHit(fz_context *context, void *opaque, int quadCount, fz_quad *quads)
+static int CoveAppendSearchQuads(CoveSearchBuffer *buffer, int quadCount, fz_quad *quads)
 {
-    (void)context;
-    CoveSearchBuffer *buffer = (CoveSearchBuffer *)opaque;
     if (quadCount <= 0) {
         return 0;
     }
@@ -247,6 +279,22 @@ static int CoveCollectSearchHit(fz_context *context, void *opaque, int quadCount
         buffer->hitMarks[buffer->quadCount + index] = buffer->hitCount;
     }
     buffer->quadCount = required;
+    return 0;
+}
+
+static int CoveCollectSearchHit(fz_context *, void *opaque, int quadCount, fz_quad *quads)
+{
+    CoveSearchBuffer *buffer = (CoveSearchBuffer *)opaque;
+    if (quadCount <= 0) return 0;
+    if (buffer->labels) {
+        for (int i = 0; i < quadCount; ++i) {
+            fz_quad *pieces;
+            int count = cove_label_quads(buffer->labels, quads[i], &pieces);
+            if (CoveAppendSearchQuads(buffer, count, pieces)) return 1;
+        }
+    } else if (CoveAppendSearchQuads(buffer, quadCount, quads)) {
+        return 1;
+    }
     buffer->hitCount += 1;
     return 0;
 }
@@ -289,8 +337,16 @@ static BOOL CoveSearchPage(fz_context *context,
     {
         page = fz_load_page(context, document, (int)index);
         pageBounds = fz_bound_page(context, page);
-        text = fz_new_stext_page_from_page(context, page, NULL);
+        fz_matrix toPage;
+        text = cove_page_text(context, page, &toPage);
+        buffer.labels = cove_page_labels(context, page, text, 0);
+        cove_epub_prepare_search(context, page, text);
         fz_search_stext_page_cb(context, text, query, CoveCollectSearchHit, &buffer);
+        buffer.labels = nullptr;
+        if (!fz_is_identity(toPage)) {
+            for (int i = 0; i < buffer.quadCount; ++i)
+                buffer.quads[i] = fz_transform_quad(buffer.quads[i], toPage);
+        }
     }
     fz_always(context)
     {
@@ -488,15 +544,42 @@ static BOOL CoveSelectText(fz_context *context,
     {
         page = fz_load_page(context, document, (int)index);
         selection.pageBounds = fz_bound_page(context, page);
-        text = fz_new_stext_page_from_page(context, page, NULL);
+        fz_matrix toPage;
+        text = cove_page_text(context, page, &toPage);
         selection.quads = (fz_quad *)calloc((size_t)maximumQuads, sizeof(fz_quad));
         if (selection.quads == NULL) {
             fz_throw(context, FZ_ERROR_SYSTEM, "Unable to allocate text-selection geometry.");
         }
         fz_point start = fz_make_point((float)startPoint.x, (float)startPoint.y);
         fz_point end = fz_make_point((float)endPoint.x, (float)endPoint.y);
+        fz_matrix toText = fz_invert_matrix(toPage);
+        start = fz_transform_point(start, toText);
+        end = fz_transform_point(end, toText);
+        cove_labels *labels = cove_page_labels(context, page, text, 1);
+        if (labels) {
+            start = cove_label_point(labels, start);
+            end = cove_label_point(labels, end);
+        }
         selection.quadCount = fz_highlight_selection(
             context, text, start, end, selection.quads, maximumQuads);
+        if (labels && selection.quadCount > 0) {
+            int count = selection.quadCount;
+            fz_quad *logical = (fz_quad *)fz_pool_alloc(context, text->pool, count * sizeof(fz_quad));
+            memcpy(logical, selection.quads, count * sizeof(fz_quad));
+            selection.quadCount = 0;
+            for (int i = 0; i < count; ++i) {
+                fz_quad *pieces;
+                int n = cove_label_quads(labels, logical[i], &pieces);
+                if (n >= maximumQuads - selection.quadCount) {
+                    selection.quadCount = maximumQuads;
+                    break;
+                }
+                memcpy(selection.quads + selection.quadCount, pieces, n * sizeof(fz_quad));
+                selection.quadCount += n;
+            }
+        }
+        for (int i = 0; i < selection.quadCount && i < maximumQuads; ++i)
+            selection.quads[i] = fz_transform_quad(selection.quads[i], toPage);
         selection.text = fz_copy_selection(context, text, start, end, 0);
     }
     fz_always(context)
@@ -757,6 +840,23 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 - (nullable instancetype)initWithContentsOfURL:(NSURL *)url
                                          error:(NSError **)error
 {
+    return [self initWithContentsOfURL:url reflowLayout:CoveDefaultReflowLayout error:error];
+}
+
+- (nullable instancetype)initWithContentsOfURL:(NSURL *)url
+                                  reflowLayout:(CoveReflowLayout)layout
+                                         error:(NSError **)error
+{
+    CGSize size = layout.pageSize;
+    CGFloat fontSize = layout.fontSize;
+    if (!(size.width >= 100 && size.width <= 4096 && size.height >= 100 && size.height <= 4096 &&
+          fontSize >= 6 && fontSize <= 72 &&
+          (layout.lineHeightPercent == 0 || (layout.lineHeightPercent >= 100 && layout.lineHeightPercent <= 250)) &&
+          layout.pageMarginPoints >= 0 && layout.pageMarginPoints <= 32 &&
+          layout.firstLineIndentEm >= -1 && layout.firstLineIndentEm <= 2)) {
+        if (error) *error = CoveDocumentMakeError(CoveDocumentErrorInvalidRenderOptions, @"Invalid reflow layout.");
+        return nil;
+    }
     if (!url.isFileURL) {
         if (error != NULL) {
             *error = [NSError errorWithDomain:CoveDocumentErrorDomain
@@ -771,6 +871,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
         return nil;
     }
 
+    _reflowLayout = layout;
 #ifdef COVE_DJVU
     NSString *extension = url.pathExtension.lowercaseString;
     if ([extension isEqualToString:@"djvu"] || [extension isEqualToString:@"djv"]) {
@@ -786,7 +887,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     NSInteger pageCount = 0;
     char errorMessage[2048] = {0};
 
-    BOOL opened = CoveOpenDocument(url.fileSystemRepresentation,
+    BOOL opened = CoveOpenDocument(url.fileSystemRepresentation, layout,
                                    &context,
                                    &document,
                                    &pageCount,
@@ -805,7 +906,37 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     _context = context;
     _document = document;
     _pageCount = pageCount;
+    _epubProgressionRTL = cove_epub_progression_rtl(document);
     return self;
+}
+
+- (CoveEPUBAnchor)anchorForChapter:(int)chapter offset:(int64_t)offset page:(int)page y:(float)y
+{
+    CoveEPUBAnchor missing = { -1, -1, -1, 0 };
+    if (!_context || !_document) return missing;
+    int found = 0;
+    fz_var(found);
+    fz_try(_context) {
+        found = cove_epub_anchor(_context, _document, &chapter, &offset, &page, &y);
+    }
+    fz_catch(_context) {
+        fz_report_error(_context);
+        return missing;
+    }
+    if (!found || page < 0 || page >= _pageCount || !std::isfinite(y)) return missing;
+    return { chapter, offset, page, y };
+}
+
+- (CoveEPUBAnchor)epubAnchorAtPage:(NSInteger)page y:(CGFloat)y
+{
+    if (page < 0 || page >= _pageCount || !std::isfinite(y)) return { -1, -1, -1, 0 };
+    return [self anchorForChapter:-1 offset:-1 page:(int)page y:y];
+}
+
+- (CoveEPUBAnchor)resolveEPUBChapter:(NSInteger)chapter offset:(int64_t)offset
+{
+    if (chapter < 0 || chapter > INT_MAX || offset < 0) return { -1, -1, -1, 0 };
+    return [self anchorForChapter:(int)chapter offset:offset page:0 y:0];
 }
 
 - (BOOL)supportsTextSelection { return _context != NULL; }
@@ -1064,6 +1195,8 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
 
     NSMutableArray<CovePageLink *> *values = [[NSMutableArray alloc] init];
     for (fz_link *link = links; link != NULL; link = link->next) {
+        // A soft break inside an EPUB link can yield a zero-width hit area.
+        if (fz_is_empty_rect(link->rect)) continue;
         NSString *uri = CoveStringFromUTF8(link->uri);
         CovePageLink *value = [[CovePageLink alloc]
             initWithPageIndex:index

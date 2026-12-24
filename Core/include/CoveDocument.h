@@ -117,11 +117,41 @@ typedef NS_ERROR_ENUM(CoveDocumentErrorDomain, CoveDocumentError) {
 - (void)close;
 @end
 
+// A negative chapter denotes an unavailable anchor. Only chapter and offset
+// persist across layouts. Page and baseline are specific to the open document.
+typedef struct {
+    NSInteger chapter;
+    int64_t offset;
+    NSInteger page;
+    CGFloat baseline;
+} CoveEPUBAnchor;
+
+// Passed by value so independent MuPDF contexts use the same pagination.
+typedef struct {
+    CGSize pageSize;
+    CGFloat fontSize;
+    // Zero keeps the book's line height or @page rule, independently.
+    NSInteger lineHeightPercent;
+    NSInteger pageMarginPoints;
+    // -1 preserves publisher CSS. Zero explicitly removes paragraph indentation.
+    NSInteger firstLineIndentEm;
+} CoveReflowLayout;
+
+FOUNDATION_EXPORT const CoveReflowLayout CoveDefaultReflowLayout;
+
 @interface CoveDocument : NSObject <CovePageSource>
+@property (nonatomic, readonly) CoveReflowLayout reflowLayout;
+/// True only for an EPUB spine with explicit right-to-left page progression.
+@property (nonatomic, readonly) BOOL epubProgressionRTL;
 @property (nonatomic, readonly) BOOL supportsTextSelection;
 
 - (nullable instancetype)initWithContentsOfURL:(NSURL *)url
+                                         error:(NSError **)error;
+- (nullable instancetype)initWithContentsOfURL:(NSURL *)url
+                                  reflowLayout:(CoveReflowLayout)layout
                                          error:(NSError **)error NS_DESIGNATED_INITIALIZER;
+- (CoveEPUBAnchor)epubAnchorAtPage:(NSInteger)page y:(CGFloat)y NS_SWIFT_NAME(epubAnchor(page:y:));
+- (CoveEPUBAnchor)resolveEPUBChapter:(NSInteger)chapter offset:(int64_t)offset NS_SWIFT_NAME(resolveEPUB(chapter:offset:));
 
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;

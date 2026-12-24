@@ -113,6 +113,12 @@ final class CoveOutlineView: NSView, NSOutlineViewDataSource, NSOutlineViewDeleg
     func outlineViewSelectionDidChange(_ notification: Notification) {
         let row = outlineView.selectedRow
         guard row >= 0, let item = outlineView.item(atRow: row) as? CoveOutlineItem else { return }
+        if item.uri.isEmpty {
+            if outlineView.isItemExpanded(item) { outlineView.collapseItem(item) }
+            else { outlineView.expandItem(item) }
+            outlineView.deselectRow(row)
+            return
+        }
         onSelect?(item)
     }
 }

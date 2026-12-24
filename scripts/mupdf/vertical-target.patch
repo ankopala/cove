@@ -1,0 +1,78 @@
+--- a/source/html/html-outline.c
++++ b/source/html/html-outline.c
+@@ -159,11 +159,12 @@
+ }
+ 
+ static float
+-find_flow_top(fz_html_flow *node)
++find_flow_top(fz_html_flow *node, float *x)
+ {
+ 	// try to find next "real" element
+ 	while (node->type == FLOW_ANCHOR && node->next)
+ 		node = node->next;
++	if (x) *x = node->x;
+ 	// an image flow node's coordinates are the top left corner
+ 	if (node->type == FLOW_IMAGE)
+ 		return node->y;
+@@ -172,19 +173,19 @@
+ }
+ 
+ static float
+-find_flow_target(fz_html_flow *flow, const char *id)
++find_flow_target(fz_html_flow *flow, const char *id, float *x)
+ {
+ 	while (flow)
+ 	{
+ 		if (flow->box->id && !strcmp(id, flow->box->id))
+-			return find_flow_top(flow);
++			return find_flow_top(flow, x);
+ 		flow = flow->next;
+ 	}
+ 	return -1;
+ }
+ 
+ static float
+-find_box_target(fz_html_box *box, const char *id)
++find_box_target(fz_html_box *box, const char *id, float *x)
+ {
+ 	float y;
+ 	while (box)
+@@ -193,18 +194,18 @@
+ 		{
+ 			fz_html_flow *flow = find_first_content(box);
+ 			if (flow)
+-				return find_flow_top(flow);
++				return find_flow_top(flow, x);
+ 			return box->s.layout.y;
+ 		}
+ 		if (box->type == BOX_FLOW)
+ 		{
+-			y = find_flow_target(box->u.flow.head, id);
++			y = find_flow_target(box->u.flow.head, id, x);
+ 			if (y >= 0)
+ 				return y;
+ 		}
+ 		else
+ 		{
+-			y = find_box_target(box->down, id);
++			y = find_box_target(box->down, id, x);
+ 			if (y >= 0)
+ 				return y;
+ 		}
+@@ -216,7 +217,15 @@
+ float
+ fz_find_html_target(fz_context *ctx, fz_html *html, const char *id)
+ {
+-	return find_box_target(html->tree.root, id);
++	return find_box_target(html->tree.root, id, NULL);
++}
++
++float
++cove_find_vertical_target(fz_html *html, const char *id, float *x)
++{
++	float y = find_box_target(html->tree.root, id, x);
++	*x += html->page_margin[L];
++	return y;
+ }
+ 
+ static fz_html_flow *

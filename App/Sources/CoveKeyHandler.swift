@@ -4,12 +4,14 @@ enum CoveKeyHandler {
     enum SlideAction { case next, previous, exit }
 
     static func presentationKey(code: UInt16, characters: String?,
-                                flags: NSEvent.ModifierFlags) -> SlideAction? {
+                                flags: NSEvent.ModifierFlags, rtl: Bool = false) -> SlideAction? {
         guard flags.intersection([.command, .control, .option]).isEmpty else { return nil }
         switch code {
         case 53: return .exit
-        case 121, 124, 125: return .next
-        case 116, 123, 126: return .previous
+        case 123: return rtl ? .next : .previous
+        case 124: return rtl ? .previous : .next
+        case 121, 125: return .next
+        case 116, 126: return .previous
         default: break
         }
         switch characters {
@@ -30,7 +32,7 @@ enum CoveKeyHandler {
     // aliases and reading keys for which AppKit has different defaults.
     static func action(keyCode: UInt16, characters: String?, flags: NSEvent.ModifierFlags,
                        reading: Bool, hasTabs: Bool, searchVisible: Bool,
-                       fullScreen: Bool, scrolling: Bool = false) -> Action? {
+                       fullScreen: Bool, scrolling: Bool = false, epubRTL: Bool? = nil) -> Action? {
         let modifiers = flags.intersection([.command, .control, .option, .shift])
         if keyCode == 48, hasTabs {
             if modifiers == .control { return .nextTab }
@@ -59,6 +61,8 @@ enum CoveKeyHandler {
         case 53: // Escape
             if searchVisible { return .closeSearch }
             return fullScreen ? .fullScreen : nil
+        case 123: return epubRTL.map { .page($0 ? 1 : -1) }
+        case 124: return epubRTL.map { .page($0 ? -1 : 1) }
         case 121: return .page(1)
         case 116: return .page(-1)
         case 125: return .small(1)

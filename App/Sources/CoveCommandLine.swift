@@ -14,6 +14,12 @@ enum CoveCommandLine {
             return schedulerSmokeTest(arguments: arguments)
         case "--core-search-test":
             return coreSearchTest(arguments: arguments)
+        case "--core-epub-anchor-test":
+            return epubAnchorTest(arguments)
+        case "--core-links-json":
+            return linksJSON(arguments)
+        case "--core-outline-json":
+            return outlineJSON(arguments)
         case "--core-navigation-test":
             return coreNavigationTest(arguments: arguments)
         case "--core-selection-test":
@@ -234,6 +240,156 @@ enum CoveCommandLine {
         }
     }
 
+    private static func checkEPUBWorkers(url: URL, book: CoveDocument, query: String,
+                                         page: Int, top: CGFloat, bottom: CGFloat) throws -> Bool {
+        let layout = book.reflowLayout
+        let sizes = Array(repeating: layout.pageSize, count: book.pageCount)
+        let thumbnails = CoveThumbnailRenderer(url: url, sizes: sizes, reflowLayout: layout)
+        let renderer = CoveRenderScheduler(documentURL: url, workerCount: 2, reflowLayout: layout)
+        let search = CoveSearchSession(documentURL: url, reflowLayout: layout)
+        defer {
+            search.invalidate()
+            renderer.invalidate()
+        }
+
+        func identical(_ image: CGImage?, _ reference: CGImage) -> Bool {
+            guard let image, image.width == reference.width, image.height == reference.height,
+                  let pixels = image.dataProvider?.data, let expected = reference.dataProvider?.data else {
+                return false
+            }
+            return CFEqual(pixels, expected)
+        }
+
+        let scale = 288 / max(layout.pageSize.width, layout.pageSize.height)
+        let preview = try book.renderPage(at: page, scale: scale, rotation: 0)
+        thumbnails.request(page..<(page + 1), rotation: 0)
+        var pending = Set(max(0, page - 1)...page)
+        var failed = false
+        for index in pending {
+            let reference = try book.renderPage(at: index, scale: 1, rotation: 0)
+            renderer.requestPage(at: index, scale: 1, rotation: 0, generation: renderer.currentGeneration,
+                                 visiblePriority: true, distance: page - index) { delivered, _, image, error in
+                if delivered != index || error != nil || !identical(image, reference) { failed = true }
+                pending.remove(index)
+            }
+        }
+        var found = false
+        var finished = false
+        search.search(for: query, pageProgress: { _, index, matches in
+            if index == page, let quad = matches.first?.quads.first {
+                found = quad.upperLeft.y == top && quad.lowerLeft.y == bottom
+            }
+        }, completion: { _, scanned, _, error in
+            if error != nil || scanned != book.pageCount { failed = true }
+            finished = true
+        })
+        let deadline = Date().addingTimeInterval(10)
+        while !failed && (!pending.isEmpty || !finished || thumbnails.image(at: page) == nil) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return !failed && pending.isEmpty && finished && found && identical(thumbnails.image(at: page), preview)
+    }
+
+    private static func epubAnchorTest(_ arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2), arguments.count == 4 else { return EXIT_FAILURE }
+        let url = URL(fileURLWithPath: input)
+        func marker(_ document: CoveDocument) throws -> (Int, CGFloat, CGFloat)? {
+            for page in 0..<document.pageCount {
+                if let hit = try document.searchPage(at: page, query: arguments[3]).first,
+                   let quad = hit.quads.first {
+                    return (page, quad.upperLeft.y, quad.lowerLeft.y)
+                }
+            }
+            return nil
+        }
+        do {
+            let original = try CoveDocument(contentsOf: url)
+            guard let (page, top, bottom) = try marker(original) else {
+                return navigationTestFailure("Missing anchor marker.")
+            }
+            let frame = CGRect(x: 0, y: 0, width: 420, height: 595)
+            let old = CoveReadingPosition(page: page, zoom: 1, rotation: 0, frame: frame,
+                                          viewport: CGRect(x: 0, y: (top + bottom) / 2, width: 420, height: 200))
+            let data = try JSONEncoder().encode(old.anchored(in: original, pageHeight: frame.height))
+            let saved = try JSONDecoder().decode(CoveReadingPosition.self, from: data)
+            guard let anchor = saved.epubAnchor, anchor.chapter > 0, anchor.offset > 0,
+                  original.resolveEPUB(chapter: anchor.chapter, offset: Int64.max).chapter < 0,
+                  original.resolveEPUB(chapter: Int.max, offset: 0).chapter < 0 else {
+                return navigationTestFailure("Invalid EPUB anchor or invalid-offset handling.")
+            }
+            var layouts = [CoveDefaultReflowLayout]
+            for (_, styles) in CoveEPUBStyle.menus {
+                for style in styles {
+                    let layout = style.applied(to: CoveDefaultReflowLayout)
+                    if !layout.matches(CoveDefaultReflowLayout) { layouts.append(layout) }
+                }
+            }
+            layouts.append(CoveReflowLayout(pageSize: CGSize(width: 280, height: 360), fontSize: 18,
+                                            lineHeightPercent: 150, pageMarginPoints: 16, firstLineIndentEm: 2))
+            layouts.append(CoveReflowLayout(pageSize: CGSize(width: 660, height: 840), fontSize: 10,
+                                            lineHeightPercent: 0, pageMarginPoints: 0, firstLineIndentEm: -1))
+            for layout in layouts {
+                let height = layout.pageSize.height
+                let label = "\(layout.pageSize.width) pt wide, \(layout.fontSize) pt type, "
+                    + "line height \(layout.lineHeightPercent)%, margin \(layout.pageMarginPoints) pt"
+                    + ", indent \(layout.firstLineIndentEm) em"
+                let book = try CoveDocument(contentsOf: url, reflowLayout: layout)
+                let restored = saved.resolved(in: book) { _ in height }
+                guard let (expected, start, end) = try marker(book),
+                      restored.page == expected, (start...end).contains(restored.topY * height),
+                      !layout.matches(CoveDefaultReflowLayout) || restored == saved,
+                      layout.pageSize == frame.size || expected != page else {
+                    return navigationTestFailure("Anchor mismatch (\(label)), restored \(restored).")
+                }
+                guard try checkEPUBWorkers(url: url, book: book, query: arguments[3], page: expected,
+                                           top: start, bottom: end) else {
+                    return navigationTestFailure("EPUB render, thumbnail or search mismatch (\(label)).")
+                }
+                print("EPUB anchor and workers (\(label)): page \(restored.page + 1) of \(book.pageCount).")
+            }
+            return EXIT_SUCCESS
+        } catch {
+            return navigationTestFailure(error.localizedDescription)
+        }
+    }
+
+    private static func linksJSON(_ arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
+        do {
+            let document = try CoveDocument(contentsOf: URL(fileURLWithPath: input))
+            var items: [[String: Any]] = []
+            for page in 0..<document.pageCount {
+                for link in try document.linksOnPage(at: page) where !link.isExternal {
+                    let target = try document.resolveLinkDestination(link.uri)
+                    items.append(["source": page, "uri": link.uri, "page": target.pageIndex,
+                                  "positioned": target.hasPosition, "y": target.point.y])
+                }
+            }
+            let data = try JSONSerialization.data(withJSONObject: items, options: [.sortedKeys])
+            print(String(decoding: data, as: UTF8.self))
+            return EXIT_SUCCESS
+        } catch {
+            return navigationTestFailure(error.localizedDescription)
+        }
+    }
+
+    private static func outlineJSON(_ arguments: [String]) -> Int32 {
+        guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
+        do {
+            let document = try CoveDocument(contentsOf: URL(fileURLWithPath: input))
+            func entry(_ item: CoveOutlineItem) throws -> [String: Any] {
+                let page = item.uri.isEmpty ? -1 : try document.resolveLinkDestination(item.uri).pageIndex
+                return ["title": item.title, "uri": item.uri, "page": page, "children": try item.children.map(entry)]
+            }
+            let items = try document.outline().map(entry)
+            let data = try JSONSerialization.data(withJSONObject: items, options: [.sortedKeys])
+            print(String(decoding: data, as: UTF8.self))
+            return EXIT_SUCCESS
+        } catch {
+            return navigationTestFailure(error.localizedDescription)
+        }
+    }
+
     private static func coreNavigationTest(arguments: [String]) -> Int32 {
         guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
         do {
@@ -328,7 +484,7 @@ enum CoveCommandLine {
                     break
                 }
             }
-            guard let match = found, let quad = match.quads.first else {
+            guard let match = found, let quad = match.quads.first, let last = match.quads.last else {
                 return navigationTestFailure("No text match was available for selection.")
             }
             let start = CGPoint(
@@ -336,8 +492,8 @@ enum CoveCommandLine {
                 y: (quad.upperLeft.y + quad.lowerLeft.y) / 2
             )
             let end = CGPoint(
-                x: (quad.upperRight.x + quad.lowerRight.x) / 2,
-                y: (quad.upperRight.y + quad.lowerRight.y) / 2
+                x: (last.upperRight.x + last.lowerRight.x) / 2,
+                y: (last.upperRight.y + last.lowerRight.y) / 2
             )
             let selection = try document.selectText(
                 at: match.pageIndex,
@@ -345,7 +501,9 @@ enum CoveCommandLine {
                 to: end
             )
             let copied = selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard copied == query, !selection.quads.isEmpty else {
+            // Copy preserves visual line breaks. A soft-wrapped search can span several quads.
+            let wrapped = match.quads.count > 1 && copied.replacingOccurrences(of: "\n", with: "") == query
+            guard copied == query || wrapped, !selection.quads.isEmpty else {
                 return navigationTestFailure("Copied selection was not exactly '\(query)': \(selection.text)")
             }
 

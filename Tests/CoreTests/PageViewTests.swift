@@ -1,9 +1,16 @@
 import AppKit
+import CoveCore
 
 @main
 enum PageViewTests {
-    @MainActor static func main() {
+    @MainActor static func main() throws {
         testThumbnailRendering()
+        testPinchContinuity()
+        try testPageProgression()
+        try testVerticalText()
+        try testReflow()
+        try testEPUBStyles()
+        try testChineseTypography()
         let reader = CoveDocumentView(frame: .zero)
         let count = 1000
         let size = CGSize(width: 612, height: 792)
@@ -69,7 +76,402 @@ enum PageViewTests {
         visit(501, expecting: 501..<502)
         layout(.continuous, at: 501)
         visit(0, expecting: 0..<3)
+        let stale = reader.pageViews.first { $0.pageIndex == 0 }!
+        stale.selectionHandler = { _, _, _, _ in fatalError("Stale selection callback") }
+        reader.configure(basePageSizes: [size, size])
+        precondition(reader.pageViews.isEmpty && reader.displayedPages.isEmpty)
+        precondition(stale.selectionHandler == nil && stale.superview == nil)
+        layout(.continuous, at: 0)
+        visit(0, expecting: 0..<2)
+        precondition(!reader.pageViews.contains { $0 === stale })
         print("Page views passed: 1000-page layout, bounded mounting, reuse, jumps and layout changes.")
+    }
+
+    @MainActor static func testPinchContinuity() {
+        let reader = CoveDocumentView(frame: .zero)
+        let size = CGSize(width: 612, height: 792)
+        reader.configure(basePageSizes: Array(repeating: size, count: 1000))
+        let page = 500
+        var zoom: CGFloat = 1
+        func layout() -> CGRect {
+            reader.updateLayout(viewport: size, zoom: zoom, rotation: 0, contentsScale: 2,
+                                mode: .continuous, page: page)
+            return reader.pageFrame(at: page)
+        }
+        let initial = layout()
+        reader.mount([page], contentsScale: 2)
+        let layer = reader.pageViews.first!
+        let offset = CGPoint(x: 205, y: 270)
+        let anchor = CoveZoomAnchor(pageIndex: page, frame: initial,
+                                    point: CGPoint(x: initial.midX, y: initial.midY), viewportOffset: offset)
+        for i in 1...60 {
+            let factor = 1 + CGFloat(i) / 100
+            zoom = CoveZoom.pinched(zoom, delta: factor / (factor - 0.01) - 1)
+            let frame = layout()
+            let origin = anchor.origin(in: frame)
+            precondition(abs(frame.width - size.width * factor) < 0.0001)
+            precondition(abs(frame.midX - origin.x - offset.x) < 0.0001)
+            precondition(abs(frame.midY - origin.y - offset.y) < 0.0001)
+            precondition(reader.pageViews.first === layer && layer.frame == frame)
+        }
+        // Two tiny gestures within a render bucket, then cross its boundary.
+        zoom = CoveZoom.pinched(zoom, delta: -0.375)
+        zoom = CoveZoom.pinched(zoom, delta: 0.02)
+        let end = layout()
+        precondition(CoveZoom.quantized(zoom) == 1 && abs(end.width - 612 * 1.02) < 0.0001)
+        zoom = CoveZoom.pinched(zoom, delta: 0)
+        precondition(layout() == end)
+        zoom = CoveZoom.pinched(zoom, delta: 0.003)
+        precondition(abs(layout().width - end.width * 1.003) < 0.0001)
+        zoom = CoveZoom.pinched(zoom, delta: 0.1)
+        precondition(CoveZoom.quantized(zoom) == 1.25)
+        precondition(abs(layout().width - end.width * 1.003 * 1.1) < 0.0001)
+        let gutter = CGPoint(x: end.maxX + 6, y: end.maxY + 4)
+        let outside = CoveZoomAnchor(pageIndex: page, frame: end, point: gutter, viewportOffset: .zero)
+        let restored = outside.origin(in: end)
+        precondition(abs(restored.x - gutter.x) < 0.0001 && abs(restored.y - gutter.y) < 0.0001)
+        precondition(CoveZoom.pinched(zoom, delta: .nan) == zoom)
+        precondition(CoveZoom.pinched(zoom, delta: -2) == CoveZoom.minimum)
+        precondition(CoveZoom.pinched(zoom, delta: 10) == CoveZoom.maximum)
+        print("Pinch continuity passed: 60 frames, consecutive gestures, anchor, bucket crossing and limits.")
+    }
+
+    static func testVerticalText() throws {
+        let root = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
+        for mode in ["vertical-rl", "vertical-lr"] {
+            let url = root.appendingPathComponent(mode + ".epub")
+            let original = try CoveDocument(contentsOf: url)
+            let marker = try original.searchPage(at: 0, query: "标记")[0].quads[0]
+            let anchor = original.epubAnchor(page: 0, y: marker.upperLeft.y - 1)
+            precondition(anchor.chapter == 0 && anchor.offset > 0)
+            var narrow = CoveDefaultReflowLayout
+            narrow.pageSize = CGSize(width: 290, height: 355)
+            narrow.fontSize = 16
+            for book in [original, try CoveDocument(contentsOf: url, reflowLayout: narrow)] {
+                func quad(_ query: String, _ page: Int = 0) throws -> CoveSearchQuad {
+                    try book.searchPage(at: page, query: query)[0].quads[0]
+                }
+                let first = try quad("开篇")
+                let second = try quad("另一列")
+                precondition(first.upperRight.y > first.upperLeft.y)
+                precondition((first.upperLeft.x > second.upperLeft.x) == (mode == "vertical-rl"))
+                let links = try book.linksOnPage(at: 0)
+                let label = try quad("EPUB")
+                let center = CGPoint(x: (label.upperLeft.x + label.lowerLeft.x) / 2,
+                                     y: (label.upperLeft.y + label.upperRight.y) / 2)
+                precondition(links.contains { $0.bounds.contains(center) && $0.bounds.width > 2 * $0.bounds.height })
+                let opening = CGPoint(x: (first.upperLeft.x + first.lowerLeft.x) / 2,
+                                      y: (first.upperLeft.y + first.upperRight.y) / 2)
+                guard let link = links.first(where: { $0.bounds.contains(opening) }) else {
+                    preconditionFailure("Missing opening link in \(mode)")
+                }
+                let dest = try book.resolveLinkDestination(link.uri)
+                var count = 0
+                for page in 0..<Int(book.pageCount) {
+                    let matches = try book.searchPage(at: page, query: "WiMi")
+                    count += matches.count
+                    precondition(matches.allSatisfy { $0.quads.count == 1 })
+                }
+                precondition(count == 45 && dest.pageIndex > 0)
+                let note = try quad("注释", dest.pageIndex)
+                precondition(abs(dest.point.y - note.upperLeft.y) < 2)
+                precondition(abs(dest.point.x - note.upperLeft.x) < 10)
+                let restored = book.resolveEPUB(chapter: anchor.chapter, offset: anchor.offset)
+                let mark = try quad("标记", restored.page)
+                precondition(abs(restored.baseline - mark.upperLeft.y) < 2)
+            }
+            for fixture in ["wrapped", "columns"] {
+                let wrapped = root.appendingPathComponent("\(fixture)-\(mode).epub")
+                for book in [try CoveDocument(contentsOf: wrapped), try CoveDocument(contentsOf: wrapped, reflowLayout: narrow)] {
+                    var openingRows = 0, closingRows = 0, pages = 0
+                    for page in 0..<Int(book.pageCount) {
+                        let openings = try book.searchPage(at: page, query: "天地")
+                        let closings = try book.searchPage(at: page, query: "玄黃")
+                        let matches = openings + closings
+                        if matches.isEmpty { continue }
+                        pages += 1
+                        openingRows += openings.count
+                        closingRows += closings.count
+                        let links = try book.linksOnPage(at: page)
+                        for match in matches {
+                            let quad = match.quads[0]
+                            let point = CGPoint(x: (quad.upperLeft.x + quad.lowerRight.x) / 2,
+                                                y: (quad.upperLeft.y + quad.lowerRight.y) / 2)
+                            precondition(links.contains { $0.bounds.contains(point) })
+                        }
+                        if fixture == "columns", let first = openings.first?.quads.first,
+                           let second = closings.first?.quads.first, page == 0 {
+                            precondition((first.upperLeft.x > second.upperLeft.x) == (mode == "vertical-rl"))
+                            func middle(_ q: CoveSearchQuad) -> CGPoint {
+                                CGPoint(x: (q.upperLeft.x + q.lowerRight.x) / 2,
+                                        y: (q.upperLeft.y + q.lowerRight.y) / 2)
+                            }
+                            let selected = try book.selectText(at: page, from: middle(second), to: middle(first))
+                            precondition(selected.text == "地玄" && selected.quads.count == 2)
+                        }
+                        let destination = try book.resolveLinkDestination(links[0].uri)
+                        let last = try book.searchPage(at: destination.pageIndex, query: "末尾")
+                        precondition(last.count == 1)
+                    }
+                    precondition(openingRows == 700 && closingRows == 700 && pages > 1)
+                }
+            }
+            let mixed = root.appendingPathComponent("inline-\(mode).epub")
+            for book in [try CoveDocument(contentsOf: mixed), try CoveDocument(contentsOf: mixed, reflowLayout: narrow)] {
+                let columns = try book.searchPage(at: 0, query: "甲乙丙丁")[0].quads
+                precondition(columns.count == 2)
+                precondition((columns[0].upperLeft.x > columns[1].upperLeft.x) == (mode == "vertical-rl"))
+                let links = try book.linksOnPage(at: 0)
+                precondition(links.count == 2 && links.allSatisfy { !$0.bounds.isEmpty })
+                let link = links.first { $0.bounds.contains(midpoint(columns[0].upperLeft, columns[0].lowerRight)) }!
+                for column in columns {
+                    precondition(column.upperRight.y > column.upperLeft.y)
+                    precondition(link.bounds.insetBy(dx: -0.5, dy: -0.5).contains(column.upperLeft))
+                    precondition(link.bounds.insetBy(dx: -0.5, dy: -0.5).contains(column.lowerRight))
+                }
+                func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+                    CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+                }
+                let start = midpoint(columns[0].upperLeft, columns[0].lowerRight)
+                let end = midpoint(columns[1].upperLeft, columns[1].lowerRight)
+                let selection = try book.selectText(at: 0, from: end, to: start)
+                precondition(selection.text == "乙丙" && selection.quads.count == 2)
+                let kana = try book.searchPage(at: 0, query: "がパ")[0].quads
+                precondition(kana.count == 2)
+                // Drag partway inside the first and last cells, in reverse.
+                func point(_ cell: CoveSearchQuad, _ fraction: CGFloat) -> CGPoint {
+                    let top = midpoint(cell.upperLeft, cell.lowerLeft)
+                    return CGPoint(x: top.x, y: top.y + (cell.upperRight.y - top.y) * fraction)
+                }
+                let voiced = try book.selectText(at: 0, from: point(kana[1], 0.65), to: point(kana[0], 0.35))
+                precondition(voiced.text.utf8.elementsEqual("か\u{3099}ハ\u{309a}".utf8))
+                precondition(voiced.quads.count == 2)
+                let runs = try book.searchPage(at: 0, query: "天地玄黃宇宙洪荒日月盈昃")[0].quads
+                precondition(runs.count == 6)
+                let runLink = links.first { $0.bounds.contains(midpoint(runs[0].upperLeft, runs[0].lowerRight)) }!
+                for column in runs {
+                    precondition(runLink.bounds.contains(midpoint(column.upperLeft, column.lowerRight)))
+                }
+                let across = try book.selectText(at: 0, from: point(runs[5], 0.5), to: point(runs[0], 0.5))
+                precondition(across.text == "地玄黃宇宙洪荒日月盈" && across.quads.count == 6)
+            }
+        }
+        print("Vertical column order, multi-style labels, wrapped passages, link hit areas, targets and reflow anchors passed.")
+    }
+
+    static func testPageProgression() throws {
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        let rtl = try CoveDocument(contentsOf: url).epubProgressionRTL
+        precondition(rtl)
+        for path in ["ltr.epub", "default.epub", "invalid.epub"] {
+            let book = try CoveDocument(contentsOf: url.deletingLastPathComponent().appendingPathComponent(path))
+            precondition(!book.epubProgressionRTL)
+        }
+        for path in [CommandLine.arguments[1], CommandLine.arguments[3]] {
+            let book = try CoveDocument(contentsOf: URL(fileURLWithPath: path))
+            precondition(!book.epubProgressionRTL)
+        }
+        let spread = CovePageLayout.facing.menuLayout(bookRTL: rtl)
+        let reverse = CovePageLayout.facingRTL.menuLayout(bookRTL: rtl)
+        precondition(spread == .facingRTL && reverse == .facing)
+        precondition(spread.progressionRTL(bookRTL: rtl) && !reverse.progressionRTL(bookRTL: rtl))
+        for mode in [CovePageLayout.single, .continuous] {
+            precondition(mode.menuLayout(bookRTL: rtl) == mode && mode.progressionRTL(bookRTL: rtl))
+        }
+        for mode in CovePageLayout.allCases {
+            precondition(mode.menuLayout(bookRTL: false) == mode)
+        }
+        let size = CGSize(width: 240, height: 400)
+        let frames = spread.place([size, size], viewport: .zero, margin: 10, gap: 8).frames
+        precondition(frames[0].minX > frames[1].maxX)
+        precondition(spread.destination(from: 0, by: 1, count: 5) == 2)
+        print("EPUB page progression, menu direction and spread order passed.")
+    }
+
+    @MainActor static func testReflow() throws {
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        let initial = CoveDefaultReflowLayout
+        func fit(_ width: CGFloat, spread: Bool = false, crop: CovePageCrop = .off) -> CoveReflowLayout {
+            initial.sized(.adaptiveWidth, viewport: CGSize(width: width, height: 760), zoom: 2,
+                          margin: 16, gap: 12, spread: spread, crop: crop, rotation: 0)
+        }
+        precondition(fit(872).matches(initial))
+        precondition(fit(960).pageSize == CGSize(width: 464, height: 595))
+        precondition(fit(960, spread: true).pageSize.width == 229)
+        precondition(fit(832, crop: .medium).pageSize.width == 500)
+        precondition(fit(0).matches(initial) && fit(120).pageSize.width == 120)
+        func sized(_ rule: CoveEPUBPageSize, from source: CoveReflowLayout = CoveDefaultReflowLayout,
+                   in bounds: CGSize = CGSize(width: 960, height: 760), spread: Bool = false,
+                   crop: CovePageCrop = .off, rotation: Int = 0) -> CoveReflowLayout {
+            source.sized(rule, viewport: bounds, zoom: 2, margin: 16, gap: 12,
+                         spread: spread, crop: crop, rotation: rotation)
+        }
+        let custom = sized(.custom(width: 360, height: 520))
+        precondition(sized(.adaptiveWidth, from: custom).matches(fit(960)))
+        precondition(sized(.adaptivePage).pageSize == CGSize(width: 464, height: 364))
+        precondition(sized(.adaptivePage, spread: true).pageSize == CGSize(width: 229, height: 364))
+        precondition(sized(.adaptivePage, in: CGSize(width: 832, height: 672), crop: .medium)
+            .pageSize == CGSize(width: 500, height: 400))
+        precondition(sized(.adaptivePage, from: custom, rotation: 90).matches(custom))
+        var styled = initial
+        styled.fontSize = 16
+        for rule in CoveEPUBPageSize.presets + [.custom(width: 360, height: 520)] {
+            let target = sized(rule, from: styled)
+            precondition(target.matchesStyle(styled))
+            if let fixed = rule.fixedSize {
+                let resized = styled.sized(rule, viewport: .zero, zoom: 3, margin: 20, gap: 8,
+                                           spread: true, crop: .medium, rotation: 270)
+                precondition(target.pageSize == fixed && resized.matches(target))
+            }
+            let book = try CovePagination(url: url, layout: target)
+            precondition(book.sizes.first == target.pageSize)
+        }
+
+
+        let queue = OperationQueue()
+        let coordinator = CoveEPUBReflow(queue: queue)
+        func obsolete(_: Result<CovePagination, Error>) { fatalError("Stale pagination delivered") }
+        let narrow = fit(480)
+        var final = fit(768)
+        final.fontSize = 18
+        var invalid = narrow
+        invalid.fontSize = 0
+        var rejected = false
+        coordinator.request(url: url, current: initial, target: invalid, delay: 0) { result in
+            guard case .failure = result else { fatalError("Accepted an invalid layout") }
+            rejected = true
+        }
+        let failureDeadline = Date().addingTimeInterval(5)
+        while !rejected && Date() < failureDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(rejected && coordinator.requested == nil)
+
+        // Finish the first request while the main thread is busy. Its completion
+        // must be ignored even though no more worker cancellation checks can run.
+        coordinator.request(url: url, current: initial, target: narrow, delay: 0, completion: obsolete)
+        queue.waitUntilAllOperationsAreFinished()
+        coordinator.request(url: url, current: initial, target: initial, delay: 0, completion: obsolete)
+        precondition(coordinator.requested == nil)
+        coordinator.request(url: url, current: initial, target: narrow, delay: 0, completion: obsolete)
+        queue.waitUntilAllOperationsAreFinished()
+        coordinator.cancel()
+        for width in 500...600 {
+            coordinator.request(url: url, current: initial, target: fit(CGFloat(width)),
+                                delay: 0.02, completion: obsolete)
+        }
+        var received: Result<CovePagination, Error>?
+        coordinator.request(url: url, current: initial, target: final, delay: 0.02) { result in
+            precondition(Thread.isMainThread && received == nil)
+            received = result
+        }
+        coordinator.request(url: url, current: initial, target: final, delay: 0.02, completion: obsolete)
+        let deadline = Date().addingTimeInterval(10)
+        while received == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        guard let received else { fatalError("Reflow timed out") }
+        let ready = try received.get()
+        precondition(ready.document.epubProgressionRTL)
+        precondition(ready.document.reflowLayout.matches(final) && coordinator.requested == nil)
+        precondition(ready.sizes.count == ready.document.pageCount && ready.sizes.allSatisfy { $0 == final.pageSize })
+        let original = try CovePagination(url: url)
+        precondition(ready.sizes.count > original.sizes.count)
+        let anchor = original.document.epubAnchor(page: original.sizes.count - 1, y: 0)
+        let target = ready.document.resolveEPUB(chapter: anchor.chapter, offset: anchor.offset)
+        precondition(target.chapter >= 0 && target.page >= original.sizes.count && target.page < ready.sizes.count)
+        print("EPUB reflow passed: adaptive and fixed page sizes, failure recovery, debounce, queued cancellation, font size and relocation.")
+    }
+
+    static func testEPUBStyles() throws {
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        // The first chapter sets 12 pt type, 140% leading and 19 pt page margins.
+        func measure(_ layout: CoveReflowLayout) throws -> (origin: CGPoint, spacing: CGFloat, linkY: CGFloat) {
+            let book = try CoveDocument(contentsOf: url, reflowLayout: layout)
+            func origin(_ query: String) throws -> CGPoint {
+                guard let point = try book.searchPage(at: 0, query: query).first?.quads.first?.upperLeft else {
+                    fatalError("Missing sample text: \(query)")
+                }
+                return point
+            }
+            let first = try origin("Start")
+            let second = try origin("Second")
+            let link = try book.linksOnPage(at: 0).first { $0.uri.hasSuffix("#local") }!
+            let target = try book.resolveLinkDestination(link.uri)
+            let local = try origin("Local note")
+            precondition(target.pageIndex == 0 && abs(target.point.y - local.y) < 5,
+                         "Footnote target \(target.point.y) vs text \(local.y)")
+            return (first, second.y - first.y, target.point.y)
+        }
+        let original = CoveDefaultReflowLayout
+        let baseline = try measure(original)
+        precondition(abs(baseline.spacing - 16.8) < 0.1, "Publisher spacing: \(baseline)")
+        for percent in [120, 150, 180, 200] {
+            let spaced = CoveEPUBStyle.lineSpacing(percent).applied(to: original)
+            let sample = try measure(spaced)
+            precondition(abs(sample.spacing - 12 * CGFloat(percent) / 100) < 0.1,
+                         "Spacing \(percent)%: \(sample)")
+            precondition(abs(sample.origin.x - baseline.origin.x) < 0.1)
+            precondition(!spaced.matches(original))
+            precondition(CoveEPUBStyle.lineSpacing(0).applied(to: spaced).matches(original))
+        }
+        for points in [8, 16, 24, 32] {
+            let inset = CoveEPUBStyle.pageMargins(points).applied(to: original)
+            let sample = try measure(inset)
+            let delta = CGFloat(points - 19)
+            precondition(abs(sample.origin.x - baseline.origin.x - delta) < 0.1 &&
+                         abs(sample.origin.y - baseline.origin.y - delta) < 0.1 &&
+                         abs(sample.linkY - baseline.linkY - delta) < 0.1, "Margin \(points): \(sample)")
+            precondition(abs(sample.spacing - baseline.spacing) < 0.1 && !inset.matches(original))
+            precondition(CoveEPUBStyle.pageMargins(0).applied(to: inset).matches(original))
+        }
+        let spaced = CoveEPUBStyle.lineSpacing(180).applied(to: original)
+        let combined = CoveEPUBStyle.pageMargins(24).applied(to: spaced)
+        let resized = combined.sized(.adaptiveWidth, viewport: CGSize(width: 780, height: 640), zoom: 2,
+                                     margin: 16, gap: 12, spread: false, crop: .off, rotation: 0)
+        precondition(resized.matchesStyle(combined) && !resized.matches(combined))
+        let sample = try measure(resized)
+        precondition(abs(sample.origin.x - baseline.origin.x - 5) < 0.1 && abs(sample.spacing - 21.6) < 0.1)
+        precondition(CoveEPUBStyle.pageMargins(0).applied(to: combined).matches(spaced))
+        for invalid in [CoveEPUBStyle.lineSpacing(-1), .lineSpacing(300), .pageMargins(-1), .pageMargins(100)] {
+            do {
+                _ = try CoveDocument(contentsOf: url, reflowLayout: invalid.applied(to: original))
+                fatalError("Invalid EPUB style was accepted")
+            } catch {}
+        }
+        print("EPUB line spacing, page margins, publisher defaults and footnote coordinates passed.")
+    }
+
+    static func testChineseTypography() throws {
+        let url = URL(fileURLWithPath: CommandLine.arguments[3])
+        var layout = CoveDefaultReflowLayout
+        layout.pageSize = CGSize(width: 121, height: 595)
+        layout.fontSize = 12
+        let book = try CoveDocument(contentsOf: url, reflowLayout: layout)
+        let selection = try book.selectText(at: 0, from: .zero, to: CGPoint(x: 121, y: 595))
+        let lines = selection.text.split(whereSeparator: \.isNewline).map(String.init)
+        let nine = String(repeating: "甲", count: 9)
+        var expected: [String] = []
+        for mark in "，。！？、》」】·・" { expected += [nine, "甲\(mark)乙乙"] }
+        for mark in ["《", "（", "「", "“", "——"] { expected += [nine, "\(mark)乙乙"] }
+        expected += [String(nine.dropLast()), "甲……乙乙", nine + "甲", "·乙乙"]
+        guard lines == expected else { fatalError("Unexpected Chinese breaks: \(lines)") }
+
+        for size: CGFloat in [12, 18] {
+            layout.fontSize = size
+            layout.pageSize.width = size * 10 + 1
+            for indent in [-1, 0, 1, 2] {
+                let style = CoveEPUBStyle.firstLineIndent(indent).applied(to: layout)
+                let doc = try CoveDocument(contentsOf: url, reflowLayout: style)
+                // The previous chapter grows to two pages at 18 pt. The first
+                // character on the next line also changes with the indent.
+                let page = doc.pageCount - 1
+                let em = indent < 0 ? 1.5 : CGFloat(indent)
+                let nextCharacter = Array("一二三四五六七八九十天")[10 - Int(ceil(em))]
+                guard let first = try doc.searchPage(at: page, query: "一").first?.quads.first?.upperLeft,
+                      let next = try doc.searchPage(at: page, query: String(nextCharacter)).first?.quads.first?.upperLeft
+                else { fatalError("Missing paragraph in typography fixture") }
+                precondition(first.y < next.y && abs(first.x - next.x - size * em) < 0.1,
+                             "Indent \(em) em at \(size) pt: \(first), \(next)")
+            }
+        }
+        print("Chinese punctuation, language boundaries, publisher and custom first-line indents passed.")
     }
 
     @MainActor static func testThumbnailRendering() {
@@ -77,7 +479,7 @@ enum PageViewTests {
         let sizes = Array(repeating: CGSize(width: 360, height: 220), count: 1000)
         weak var released: CoveThumbnailRenderer?
         autoreleasepool {
-            let renderer = CoveThumbnailRenderer(url: url, sizes: sizes)
+            let renderer = CoveThumbnailRenderer(url: url, sizes: sizes, reflowLayout: CoveDefaultReflowLayout)
             released = renderer
             var delivered = [Int]()
             renderer.onImage = { page, _ in delivered.append(page) }

@@ -1,0 +1,1069 @@
+--- a/source/html/html-parse.c
++++ b/source/html/html-parse.c
+@@ -244,9 +244,23 @@
+ 	ts->styles = NULL;
+ }
+ 
++typedef struct
++{
++	char *text;
++	fz_font **fonts;
++	int capacity, collapse;
++	int bytes, count, segments;
++} cove_styled_label;
++
+ struct genstate
+ {
+ 	fz_pool *pool;
++	const cove_styled_label *styled;
++	int styled_offset;
++	/* Reuse the largest label workspace until chapter parsing finishes. */
++	int label_capacity;
++	char *label_text;
++	fz_font **label_fonts;
+ 	fz_html_font_set *set;
+ 	fz_archive *zip;
+ 	fz_tree *images;
+@@ -257,6 +271,11 @@
+ 	int at_bol;
+ 	fz_html_box *emit_white;
+ 	int last_brk_cls;
++	int vertical;
++	int has_vertical_label;
++	int combine; /* COVE_LABEL_*, -1: inline all, 0: none, 2..4: digits */
++	const char *ruby;
++	int ruby_after;
+ 
+ 	int list_counter;
+ 	int section_depth;
+@@ -348,14 +367,15 @@
+ 	(void)add_flow(ctx, pool, top, inline_box, FLOW_SHYPHEN, 0);
+ }
+ 
+-static void add_flow_word(fz_context *ctx, fz_pool *pool, fz_html_box *top, fz_html_box *inline_box, const char *a, const char *b, int lang)
++static fz_html_flow *add_flow_word(fz_context *ctx, fz_pool *pool, fz_html_box *top, fz_html_box *inline_box, const char *a, const char *b, int lang)
+ {
+ 	fz_html_flow *flow = add_flow(ctx, pool, top, inline_box, FLOW_WORD, b - a + 1);
+ 	if (flow == NULL)
+-		return;
++		return NULL;
+ 	memcpy(flow->content.text, a, b - a);
+ 	flow->content.text[b - a] = 0;
+ 	flow->markup_lang = lang;
++	return flow;
+ }
+ 
+ static void add_flow_image(fz_context *ctx, fz_pool *pool, fz_html_box *top, fz_html_box *inline_box, fz_image *img)
+@@ -387,6 +407,8 @@
+ 		text += fz_chartorune(&rune, text);
+ 		offset--;
+ 	}
++	/* A bidi split invalidates a combined cell or base/reading pair. */
++	flow->has_ruby = flow->combined = flow->horizontal_run = flow->vertical_label = flow->label_fonts = 0;
+ 	len = strlen(text);
+ 	new_flow = fz_pool_alloc(ctx, pool, offsetof(fz_html_flow, content) + len+1);
+ 	memcpy(new_flow, flow, offsetof(fz_html_flow, content));
+@@ -483,19 +505,75 @@
+ 	return flow;
+ }
+ 
++static int quote_context(int c)
++{
++	return ucdn_get_script(c) == UCDN_SCRIPT_HAN ||
++		(c >= 0x3000 && c <= 0x303f) || (c >= 0xff01 && c <= 0xff60) ||
++		c == 0x2018 || c == 0x2019 || c == 0x201c || c == 0x201d;
++}
++
++/* Decide both ends together for mixed labels like “新版EPUB”. Stop at
++ * another opener of the same kind so malformed input stays linear. */
++static int vertical_quote(int c, int previous, const char *pos, const char *next,
++	const char *end, int lang, const char **closing)
++{
++	int chinese = lang == FZ_LANG_zh || lang == FZ_LANG_zh_Hans || lang == FZ_LANG_zh_Hant;
++	int inner = 0, has_cjk = 0;
++	const char *p = next;
++	if (!chinese && lang != FZ_LANG_UNSET)
++		return 0;
++	if (c == 0x201d || c == 0x2019)
++		return pos == *closing || (previous ? quote_context(previous) : chinese);
++	if (c != 0x201c && c != 0x2018)
++		return 0;
++	while (p < end)
++	{
++		const char *start = p;
++		int rune;
++		p += fz_chartorunen(&rune, p, end - p);
++		if (rune == c)
++			break;
++		if (rune == c + 1)
++		{
++			if (rune == 0x2019 && p < end && ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')))
++				continue;
++			if (has_cjk)
++				*closing = start;
++			return has_cjk;
++		}
++		if (!inner)
++			inner = rune;
++		if (rune < 0x2018 || rune > 0x201d)
++			has_cjk |= quote_context(rune);
++	}
++	return inner ? quote_context(inner) : chinese;
++}
++
+ static void
+-generate_text_run(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const char *mark, const char *end, int lang, struct genstate *g)
++generate_text_segment(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const char *mark, const char *end, int lang, struct genstate *g, int combined)
+ {
+ 	fz_pool *pool = g->pool;
+ 	int bsp = box->style->white_space & WS_ALLOW_BREAK_SPACE;
+ 	const char *text = mark;
+ 	const char *prev;
+-	int c;
++	int c, previous = 0;
++	const char *closing[2] = { NULL, NULL };
+ 
+ 	while (text < end)
+ 	{
++		int corner, separator;
+ 		prev = text;
+ 		text += fz_chartorune(&c, text);
++		corner = g->vertical && !combined && !g->ruby && c >= 0x2018 && c <= 0x201d &&
++			vertical_quote(c, previous, prev, text, end, lang, &closing[c >= 0x201c]);
++		separator = 0;
++		if (g->vertical && !combined && c == 0xb7 && text < end && ucdn_get_script(previous) == UCDN_SCRIPT_HAN)
++		{
++			int next;
++			fz_chartorunen(&next, text, end - text);
++			separator = ucdn_get_script(next) == UCDN_SCRIPT_HAN;
++		}
++		previous = c;
+ 		if (c == 0xAD) /* soft hyphen */
+ 		{
+ 			if (mark != prev)
+@@ -508,6 +586,21 @@
+ 		else if (bsp) /* allow soft breaks */
+ 		{
+ 			int this_brk_cls = ucdn_get_resolved_linebreak_class(c);
++			/* In Chinese, distinguish opening and closing double quotes
++			 * and keep name separators with the preceding character. */
++			if (separator)
++				this_brk_cls = UCDN_LINEBREAK_CLASS_NS;
++			else if (corner)
++				this_brk_cls = c == 0x201c || c == 0x2018 ? UCDN_LINEBREAK_CLASS_OP : UCDN_LINEBREAK_CLASS_CL;
++			else if (lang == FZ_LANG_zh || lang == FZ_LANG_zh_Hans || lang == FZ_LANG_zh_Hant)
++			{
++				if (c == 0x201C)
++					this_brk_cls = UCDN_LINEBREAK_CLASS_OP;
++				else if (c == 0x201D)
++					this_brk_cls = UCDN_LINEBREAK_CLASS_CL;
++				else if (c == 0x00B7 || c == 0x30FB)
++					this_brk_cls = UCDN_LINEBREAK_CLASS_NS;
++			}
+ 			if (this_brk_cls <= UCDN_LINEBREAK_CLASS_ZWJ)
+ 			{
+ 				int brk = pairbrk[g->last_brk_cls][this_brk_cls];
+@@ -517,7 +610,7 @@
+ 				if (brk == '#') brk = '^';
+ 				if (brk == '%') brk = '^';
+ 
+-				if (brk == '_')
++				if (brk == '_' && ((!g->ruby && !combined) || prev == mark))
+ 				{
+ 					if (mark != prev)
+ 						add_flow_word(ctx, pool, flow, box, mark, prev, lang);
+@@ -528,12 +621,182 @@
+ 				g->last_brk_cls = this_brk_cls;
+ 			}
+ 		}
++		if (corner || separator)
++		{
++			fz_html_flow *punct;
++			if (mark != prev)
++				add_flow_word(ctx, pool, flow, box, mark, prev, lang);
++			punct = add_flow_word(ctx, pool, flow, box, prev, text, lang);
++			if (punct)
++				punct->vertical_mark = 1;
++			mark = text;
++		}
+ 	}
+-	if (mark != text)
++	if (combined)
++	{
++		fz_html_flow *word;
++		if (g->styled)
++		{
++			int bytes = text - mark + 1;
++			const char *cell = mark;
++			int first = g->styled_offset, extra;
++			while (cell < text)
++			{
++				int base, accent;
++				cove_label_cell(&cell, &base, &accent);
++				++g->styled_offset;
++			}
++			extra = (g->styled_offset - first) * sizeof(fz_font *);
++			word = add_flow(ctx, pool, flow, box, FLOW_WORD, bytes + extra);
++			if (word)
++			{
++				memcpy(word->content.text, mark, bytes - 1);
++				word->content.text[bytes - 1] = 0;
++				memcpy(word->content.text + bytes, g->styled->fonts + first, extra);
++				word->label_fonts = 1;
++				word->label_break = *end == '\n' && end[1] != '\n';
++				word->markup_lang = lang;
++			}
++		}
++		else
++			word = add_flow_word(ctx, pool, flow, box, mark, text, lang);
++		if (word)
++		{
++			word->combined = word->atomic = 1;
++			word->horizontal_run = g->combine == COVE_LABEL_HORIZONTAL || g->combine == COVE_LABEL_WRAPPED;
++			if (g->combine == COVE_LABEL_RL || g->combine == COVE_LABEL_LR)
++			{
++				word->vertical_label = g->combine == COVE_LABEL_RL ? 1 : -1;
++				g->has_vertical_label = 1;
++			}
++		}
++	}
++	else if (g->ruby)
++	{
++		size_t base = text - mark + 1, reading = strlen(g->ruby) + 1;
++		fz_html_flow *word = add_flow(ctx, pool, flow, box, FLOW_WORD, base + reading);
++		if (!word)
++			return;
++		memcpy(word->content.text, mark, base);
++		memcpy(word->content.text + base, g->ruby, reading);
++		word->markup_lang = lang;
++		word->has_ruby = word->atomic = 1;
++		word->ruby_after = g->ruby_after;
++	}
++	else if (mark != text)
+ 		add_flow_word(ctx, pool, flow, box, mark, text, lang);
+ }
+ 
+ static void
++generate_text_run(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const char *mark, const char *end, int lang, struct genstate *g)
++{
++	const char *p = mark;
++	if (g->combine == COVE_COLUMNS_RL || g->combine == COVE_COLUMNS_LR)
++	{
++		int mode = g->combine;
++		int rows = fz_maxi(1, (int)floorf(box->style->height.value + 0.0001f));
++		g->combine = mode == COVE_COLUMNS_RL ? COVE_LABEL_RL : COVE_LABEL_LR;
++		while (mark < end)
++		{
++			/* Look ahead one cell so punctuation and combining marks stay
++			 * with their base even at a line or page boundary. */
++			int classes[COVE_LABEL_LIMIT + 1], count = 0, stop, previous = 0;
++			const char *edges[COVE_LABEL_LIMIT + 1];
++			p = mark;
++			while (p < end && count <= rows)
++			{
++				int base, mark_char;
++				int c = cove_label_cell(&p, &base, &mark_char);
++				classes[count] = cove_break_class(c, previous, p);
++				previous = c;
++				edges[count++] = p;
++			}
++			stop = cove_column_stop(classes, count, rows);
++			generate_text_segment(ctx, box, flow, mark, edges[stop-1], lang, g, 1);
++			mark = edges[stop-1];
++			if (mark < end)
++			{
++				add_flow_sbreak(ctx, g->pool, flow, box);
++				g->last_brk_cls = UCDN_LINEBREAK_CLASS_WJ;
++			}
++		}
++		g->combine = mode;
++		return;
++	}
++	/* Each horizontal row occupies one cell along the chapter's vertical
++	 * axis. Only expose soft breaks between rows, never within one. */
++	if (g->combine == COVE_LABEL_WRAPPED)
++	{
++		float width = box->style->width.value, used = 0;
++		const char *candidate = NULL;
++		int previous = 0, before = 0;
++		int index = g->styled ? g->styled_offset : 0;
++		while (p < end)
++		{
++			fz_font *face;
++			int c, gid, n = fz_chartorunen(&c, p, end - p);
++			int cls = cove_break_class(c, previous, p + n);
++			float advance;
++			fz_font *font = g->styled ? g->styled->fonts[index] : box->style->font;
++			gid = fz_encode_character_with_fallback(ctx, font, c, 0, lang, &face);
++			advance = gid < 0 ? 0 : fz_advance_glyph(ctx, face, gid, 0);
++			if (c != ' ' && p > mark && cove_break_allowed(before, cls))
++				candidate = p;
++			if (c != ' ' && p > mark && used + advance > width + 0.0001f)
++			{
++				if (candidate)
++					p = candidate;
++				generate_text_segment(ctx, box, flow, mark, p, lang, g, 1);
++				add_flow_sbreak(ctx, g->pool, flow, box);
++				g->last_brk_cls = UCDN_LINEBREAK_CLASS_WJ;
++				mark = p;
++				used = 0;
++				candidate = NULL;
++				previous = 0;
++				index = g->styled ? g->styled_offset : 0;
++				continue;
++			}
++			previous = c;
++			before = cls;
++			++index;
++			used += advance;
++			p += n;
++		}
++		if (mark < end)
++			generate_text_segment(ctx, box, flow, mark, end, lang, g, 1);
++		return;
++	}
++	if (g->combine <= 0)
++	{
++		generate_text_segment(ctx, box, flow, mark, end, lang, g, g->combine < 0);
++		return;
++	}
++
++	/* Keep complete decimal runs together. Splitting the input here leaves
++	 * the Unicode break state intact across surrounding CJK characters. */
++	while (p < end)
++	{
++		const char *digits;
++		if (*p < '0' || *p > '9')
++		{
++			++p;
++			continue;
++		}
++		digits = p;
++		while (p < end && *p >= '0' && *p <= '9')
++			++p;
++		if (p - digits > g->combine)
++			continue;
++		if (mark < digits)
++			generate_text_segment(ctx, box, flow, mark, digits, lang, g, 0);
++		generate_text_segment(ctx, box, flow, digits, p, lang, g, 1);
++		mark = p;
++	}
++	if (mark < end)
++		generate_text_segment(ctx, box, flow, mark, end, lang, g, 0);
++}
++
++static void
+ generate_text_run_with_hyphens(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const char *mark, const char *end, int lang, fz_hyphenator *hyph, struct genstate *g)
+ {
+ 	char word[256];
+@@ -574,7 +837,7 @@
+ 	if (flow == NULL)
+ 		return;
+ 
+-	if (box->style->hyphens == HYP_AUTO && lang != FZ_LANG_UNSET)
++	if (!g->ruby && g->combine >= 0 && box->style->hyphens == HYP_AUTO && lang != FZ_LANG_UNSET)
+ 	{
+ 		hyph = fz_lookup_hyphenator(ctx, lang);
+ 		if (!hyph)
+@@ -586,8 +849,29 @@
+ 
+ 	while (*text)
+ 	{
+-		if (bnl && (*text == '\n' || *text == '\r'))
++		if (g->styled && *text == '\n')
+ 		{
++			/* Extra breaks consume one blank cell on the outer axis. A space
++			 * keeps the logical separator and has no visible ink. */
++			if (text > g->styled->text && text[-1] == '\n')
++			{
++				fz_html_flow *blank = add_flow_word(ctx, pool, flow, box, space, space + 1, lang);
++				if (blank)
++				{
++					blank->atomic = blank->combined = 1;
++					blank->label_break = text[1] != '\n';
++					blank->horizontal_run = g->combine == COVE_LABEL_WRAPPED;
++					if (!blank->horizontal_run)
++						blank->vertical_label = g->combine == COVE_COLUMNS_RL ? 1 : -1;
++				}
++			}
++			add_flow_sbreak(ctx, pool, flow, box);
++			g->last_brk_cls = UCDN_LINEBREAK_CLASS_WJ;
++			++g->styled_offset;
++			++text;
++		}
++		else if (bnl && (*text == '\n' || *text == '\r'))
++		{
+ 			if (text[0] == '\r' && text[1] == '\n')
+ 				text += 2;
+ 			else
+@@ -633,7 +917,8 @@
+ 			if (g->at_bol)
+ 				g->last_brk_cls = UCDN_LINEBREAK_CLASS_WJ;
+ 
+-			while (*text && !iswhite(*text))
++			while (*text && (!iswhite(*text) || (*text == ' ' &&
++				(g->combine == COVE_LABEL_WRAPPED || g->combine == COVE_COLUMNS_RL || g->combine == COVE_COLUMNS_LR))))
+ 				++text;
+ 
+ 			if (hyph)
+@@ -995,7 +1280,7 @@
+ 	return flow_box;
+ }
+ 
+-static void gen2_children(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *root_node, fz_css_match *root_match);
++static void gen2_children(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *root_node, fz_css_match *root_match, const cove_styled_label *styled);
+ 
+ static void
+ apply_attributes_as_styles(fz_context *ctx, fz_css_style *style, fz_xml *node)
+@@ -1400,6 +1685,29 @@
+ 	return 0;
+ }
+ 
++/* Preserve explicit script subtags before considering regional defaults. */
++static fz_text_language
++cove_markup_language(const char *tag)
++{
++	if (!fz_strncasecmp(tag, "zh-", 3))
++	{
++		const char *part = tag + 3;
++		size_t len = strcspn(part, "-");
++		if (len == 4 && !fz_strncasecmp(part, "Hans", 4))
++			return FZ_LANG_zh_Hans;
++		if (len == 4 && !fz_strncasecmp(part, "Hant", 4))
++			return FZ_LANG_zh_Hant;
++		if (len == 2 && (!fz_strncasecmp(part, "CN", 2) || !fz_strncasecmp(part, "SG", 2)))
++			return FZ_LANG_zh_Hans;
++		if (len == 2 && (!fz_strncasecmp(part, "TW", 2) || !fz_strncasecmp(part, "HK", 2) || !fz_strncasecmp(part, "MO", 2)))
++			return FZ_LANG_zh_Hant;
++	}
++	return fz_text_language_from_string(tag);
++}
++
++static int inline_label_mode(fz_context *ctx, struct genstate *g, fz_css_match *match,
++	fz_xml *node, fz_css_style *style, cove_styled_label *runs);
++
+ static void gen2_tag(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node,
+ 	fz_css_match *match, int display, fz_css_style *style)
+ {
+@@ -1408,6 +1716,9 @@
+ 	const char *lang_att;
+ 	const char *dir_att;
+ 
++	int label = 0;
++	cove_styled_label runs;
++	const cove_styled_label *styled = NULL;
+ 	int save_markup_dir = g->markup_dir;
+ 	int save_markup_lang = g->markup_lang;
+ 	char *save_href = g->href;
+@@ -1428,6 +1739,15 @@
+ 
+ 	tag = fz_xml_tag(node);
+ 
++	/* The body inherits the root's writing mode unless it overrides it. */
++	if (tag && (!strcmp(tag, "html") || !strcmp(tag, "body")) && match->value[PRO_WRITING_MODE])
++	{
++		const char *mode = match->value[PRO_WRITING_MODE]->data;
++		if (!fz_strcasecmp(mode, "vertical-rl")) g->vertical = 1;
++		else if (!fz_strcasecmp(mode, "vertical-lr")) g->vertical = -1;
++		else if (!fz_strcasecmp(mode, "horizontal-tb") || !fz_strcasecmp(mode, "initial")) g->vertical = 0;
++	}
++
+ 	if (style->direction == FZ_BIDI_UNSET)
+ 	{
+ 		dir_att = fz_xml_att(node, "dir");
+@@ -1449,14 +1769,27 @@
+ 	}
+ 
+ 	lang_att = fz_xml_att(node, "lang");
++	if (!lang_att)
++		lang_att = fz_xml_att(node, "xml:lang");
+ 	if (lang_att)
+-		g->markup_lang = fz_text_language_from_string(lang_att);
++		g->markup_lang = cove_markup_language(lang_att);
+ 
++	if (!g->is_fb2 && (display == DIS_INLINE || display == DIS_INLINE_BLOCK))
++	{
++		runs.segments = 0;
++		label = inline_label_mode(ctx, g, match, node, style, &runs);
++		if (runs.segments > 0)
++			styled = &runs;
++	}
++
+ 	switch (display)
+ 	{
+ 	case DIS_INLINE_BLOCK:
+-		// TODO handle inline block as a flow node
+-		this_box = gen2_block(ctx, g, root_box, node, style);
++		if (label == COVE_LABEL_RL || label == COVE_LABEL_LR || label == COVE_LABEL_WRAPPED ||
++			label == COVE_COLUMNS_RL || label == COVE_COLUMNS_LR)
++			this_box = gen2_inline(ctx, g, root_box, node, style);
++		else
++			this_box = gen2_block(ctx, g, root_box, node, style);
+ 		break;
+ 
+ 	case DIS_BLOCK:
+@@ -1514,6 +1847,11 @@
+ 	if (this_box == NULL)
+ 		goto end;
+ 
++	/* Keep the direction on the owner. Descendants still generate their own
++	 * boxes, so the leaf retains its font, link and fragment target. */
++	if (this_box->type == BOX_INLINE)
++		this_box->label_mode = label;
++
+ 	if (tag && (!strcmp(tag, "ol") || !strcmp(tag, "ul") || !strcmp(tag, "dl")))
+ 	{
+ 		int save_list_counter = g->list_counter;
+@@ -1522,14 +1860,14 @@
+ 			g->list_counter = fz_atoi(start_att);
+ 		else
+ 			g->list_counter = 1;
+-		gen2_children(ctx, g, this_box, node, match);
++		gen2_children(ctx, g, this_box, node, match, styled);
+ 		g->list_counter = save_list_counter;
+ 	}
+ 	else if (tag && !strcmp(tag, "section"))
+ 	{
+ 		int save_section_depth = g->section_depth;
+ 		g->section_depth++;
+-		gen2_children(ctx, g, this_box, node, match);
++		gen2_children(ctx, g, this_box, node, match, styled);
+ 		g->section_depth = save_section_depth;
+ 	}
+ 	else if (display == DIS_TABLE)
+@@ -1541,7 +1879,7 @@
+ 			g->tab_styles.maxcols = 0;
+ 			g->tab_styles.ncols = 0;
+ 			g->tab_styles.styles = NULL;
+-			gen2_children(ctx, g, this_box, node, match);
++			gen2_children(ctx, g, this_box, node, match, styled);
+ 		}
+ 		fz_always(ctx)
+ 		{
+@@ -1554,7 +1892,7 @@
+ 	}
+ 	else
+ 	{
+-		gen2_children(ctx, g, this_box, node, match);
++		gen2_children(ctx, g, this_box, node, match, styled);
+ 	}
+ 
+ end:
+@@ -1564,9 +1902,356 @@
+ 	g->depth--;
+ }
+ 
+-static void gen2_children(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *root_node, fz_css_match *root_match)
++/* Validate the whole sequence before emitting anything. Complex ruby keeps
++ * the ordinary inline fallback, including publisher-provided parentheses. */
++static fz_xml *ruby_part(fz_xml *node)
+ {
++	while (node && (fz_xml_is_tag(node, "rp") ||
++		(fz_xml_text(node) && is_all_white(fz_xml_text(node)))))
++		node = fz_xml_next(node);
++	return node;
++}
++
++static const char *single_text_child(fz_xml *node)
++{
++	fz_xml *child = fz_xml_down(node);
++	return child && !fz_xml_next(child) ? fz_xml_text(child) : NULL;
++}
++
++static int simple_ruby(fz_xml *root)
++{
++	fz_xml *node = ruby_part(fz_xml_down(root));
++	if (!node)
++		return 0;
++	while (node)
++	{
++		const char *base = fz_xml_is_tag(node, "rb") ? single_text_child(node) : fz_xml_text(node);
++		const char *reading;
++		int count = 0, rune;
++		if (!base || !*base)
++			return 0;
++		while (*base)
++		{
++			base += fz_chartorune(&rune, base);
++			if (ucdn_get_script(rune) != UCDN_SCRIPT_HAN || ++count > 8)
++				return 0;
++		}
++		node = ruby_part(fz_xml_next(node));
++		if (!fz_xml_is_tag(node, "rt"))
++			return 0;
++		reading = single_text_child(node);
++		if (!reading || is_all_white(reading) || strlen(reading) > 128)
++			return 0;
++		node = ruby_part(fz_xml_next(node));
++	}
++	return 1;
++}
++
++/* Over is physically right in both vertical modes. Only vertical-lr
++ * maps that side to increasing logical y. */
++static int ruby_after_baseline(fz_css_match *match, int vertical)
++{
++	for (; match; match = match->up)
++	{
++		fz_css_value *value = match->value[PRO_RUBY_POSITION];
++		if (!value || value->next)
++			continue;
++		if (!fz_strcasecmp(value->data, "under") || !fz_strcasecmp(value->data, "after"))
++			return vertical >= 0;
++		if (!fz_strcasecmp(value->data, "over") || !fz_strcasecmp(value->data, "before") ||
++			!fz_strcasecmp(value->data, "initial"))
++			break;
++	}
++	return vertical < 0;
++}
++
++static int label_text(const char *s, int vertical, int limit, int spaces)
++{
++	int count = 0, rune, cjk = 0;
++	while (s && *s)
++	{
++		int base, mark;
++		if (vertical)
++			rune = cove_label_cell(&s, &base, &mark);
++		else
++			s += fz_chartorune(&rune, s);
++		if (++count > limit)
++			return 0;
++		if (spaces && (rune == ' ' || rune == '\n' ||
++			(rune < 128 && strchr(".,:;!?()[]{}'\"/-", rune)) ||
++			rune == 0x2013 || rune == 0x2014 || rune == 0x2026 || rune == 0xb7 ||
++			cove_vertical_form(cove_label_rune(rune))))
++		{
++			if (vertical)
++				++cjk;
++			continue;
++		}
++		if (ucdn_get_script(rune) == UCDN_SCRIPT_HAN ||
++			(vertical && ((rune >= 0x3041 && rune <= 0x3096) ||
++				(rune >= 0x309d && rune <= 0x309f) || (rune >= 0x30a1 && rune <= 0x30ff) ||
++				(rune >= 0x31f0 && rune <= 0x31ff) || rune == 0x3005 || rune == 0xb7 ||
++				cove_vertical_form(cove_label_rune(rune)))))
++			++cjk;
++		else if (!(rune >= '0' && rune <= '9') && !(rune >= 'A' && rune <= 'Z') &&
++			!(rune >= 'a' && rune <= 'z'))
++			return 0;
++	}
++	return count && (spaces || (!vertical && !cjk) || cjk == count);
++}
++
++static int simple_label(fz_xml *parent, int vertical, int limit)
++{
++	const char *s;
++	while (!(s = single_text_child(parent)))
++	{
++		fz_xml *child = fz_xml_down(parent);
++		if (!child || fz_xml_next(child) ||
++			!(fz_xml_is_tag(child, "span") || fz_xml_is_tag(child, "a") ||
++			  fz_xml_is_tag(child, "em") || fz_xml_is_tag(child, "strong") ||
++			  fz_xml_is_tag(child, "b") || fz_xml_is_tag(child, "i")))
++			return 0;
++		parent = child;
++	}
++	return label_text(s, vertical, limit, 0);
++}
++
++/* A byte count also bounds the number of cells. Reserve scratch space
++ * only for a candidate with multiple nodes, not for ordinary paragraphs. */
++static int label_bytes(fz_xml *parent, int depth)
++{
+ 	fz_xml *node;
++	int total = 0;
++	if (depth > 8)
++		return 0;
++	for (node = fz_xml_down(parent); node; node = fz_xml_next(node))
++	{
++		const char *s = fz_xml_text(node);
++		size_t bytes = s ? strlen(s) : fz_xml_is_tag(node, "br") ? 1 : (size_t)label_bytes(node, depth + 1);
++		if (!bytes || bytes > INT_MAX / sizeof(fz_font *) - total)
++			return 0;
++		total += (int)bytes;
++	}
++	return total;
++}
++
++static int passage_text(const char *s, int vertical)
++{
++	return s && *s && !iswhite(*s) && !iswhite(s[strlen(s)-1]) && !strstr(s, "  ") &&
++		!strchr(s, '\n') &&
++		label_text(s, vertical, INT_MAX, 1);
++}
++
++/* Only coalesce runs that differ in typeface. A link, fragment, generated
++ * content or separate box needs the ordinary HTML traversal. */
++static int collect_label(fz_context *ctx, struct genstate *g, fz_xml *parent,
++	fz_css_match *up, fz_font *font, cove_styled_label *out, int vertical, int limit, int depth)
++{
++	fz_xml *node;
++	if (depth > 8 || !fz_xml_down(parent))
++		return 0;
++	for (node = fz_xml_down(parent); node; node = fz_xml_next(node))
++	{
++		const char *s = fz_xml_text(node);
++		if (s)
++		{
++			int start = out->bytes;
++			while (*s)
++			{
++				const char *begin = s;
++				int base, mark;
++				if (out->collapse && iswhite(*s))
++				{
++					++s;
++					if (!out->bytes || iswhite(out->text[out->bytes - 1]))
++						continue;
++					out->text[out->bytes++] = ' ';
++				}
++				else
++				{
++					if (*s == '\n' || *s == '\r' || *s == '\t')
++						return 0;
++					cove_label_cell(&s, &base, &mark);
++					memcpy(out->text + out->bytes, begin, s - begin);
++					out->bytes += s - begin;
++				}
++				if (out->count >= limit || out->count >= out->capacity)
++					return 0;
++				out->fonts[out->count++] = font;
++			}
++			out->text[out->bytes] = 0;
++			/* A combining mark cannot start a separate styled run. */
++			if (out->bytes > start && !label_text(out->text + start, vertical, limit, limit == INT_MAX))
++				return 0;
++			out->segments++;
++		}
++		else
++		{
++			fz_css_match match;
++			fz_css_style style;
++			int i, br = fz_xml_is_tag(node, "br");
++			if (!(br || fz_xml_is_tag(node, "span") || fz_xml_is_tag(node, "b") ||
++				fz_xml_is_tag(node, "i") || fz_xml_is_tag(node, "strong") || fz_xml_is_tag(node, "em")) ||
++				fz_xml_att(node, "id") || fz_xml_att(node, "lang") || fz_xml_att(node, "xml:lang") ||
++				fz_xml_att(node, "dir"))
++				return 0;
++			for (i = FZ_CSS_PSEUDO_BEFORE; i <= FZ_CSS_PSEUDO_AFTER; i++)
++			{
++				fz_match_css(ctx, &match, up, g->css, node, i, g->publisher_css);
++				if (fz_get_css_match_content(&match))
++					return 0;
++			}
++			fz_match_css(ctx, &match, up, g->css, node, FZ_CSS_PSEUDO_NONE, g->publisher_css);
++			if (fz_get_css_match_display(&match) != DIS_INLINE)
++				return 0;
++			for (i = 0; i < NUM_PROPERTIES; i++)
++				if (match.value[i] && i != PRO_FONT_STYLE && i != PRO_FONT_WEIGHT &&
++					i != PRO_FONT_FAMILY && i != PRO_DISPLAY)
++					return 0;
++			if (br)
++			{
++				if (!out->collapse || !out->bytes)
++					return 0;
++				if (out->text[out->bytes - 1] == ' ')
++				{
++					--out->bytes;
++					--out->count;
++				}
++				if (!out->bytes)
++					return 0;
++				out->text[out->bytes++] = '\n';
++				out->text[out->bytes] = 0;
++				out->fonts[out->count++] = font;
++				continue;
++			}
++			fz_apply_css_style(ctx, g->set, &style, &match);
++			if (!collect_label(ctx, g, node, &match, style.font, out, vertical, limit, depth + 1))
++				return 0;
++		}
++	}
++	return 1;
++}
++
++static int inline_label_mode(fz_context *ctx, struct genstate *g, fz_css_match *match,
++	fz_xml *node, fz_css_style *style, cove_styled_label *runs)
++{
++	fz_css_value *mode = match->value[PRO_WRITING_MODE];
++	int direction, limit = COVE_LABEL_SHORT, wrap = 0;
++	int vertical = !g->vertical;
++	if (!mode || !fz_strcasecmp(mode->data, "inherit"))
++		return 0;
++	if (mode->next)
++		return COVE_LABEL_RESET;
++	if (vertical)
++	{
++		if (!fz_strcasecmp(mode->data, "vertical-rl"))
++			direction = COVE_LABEL_RL;
++		else if (!fz_strcasecmp(mode->data, "vertical-lr"))
++			direction = COVE_LABEL_LR;
++		else
++			return COVE_LABEL_RESET;
++		if (style->height.value > 0 && (style->height.unit == N_SCALE || style->height.unit == N_LENGTH))
++			limit = COVE_LABEL_LIMIT;
++	}
++	else if (!fz_strcasecmp(mode->data, "horizontal-tb"))
++	{
++		if (style->width.unit == N_SCALE && style->width.value > 0 && style->width.value <= COVE_LABEL_LIMIT)
++			wrap = COVE_LABEL_WRAPPED;
++		if (!wrap && fz_get_css_match_display(match) != DIS_INLINE)
++			return COVE_LABEL_RESET;
++		direction = COVE_LABEL_HORIZONTAL;
++	}
++	else
++		return COVE_LABEL_RESET;
++
++	if (vertical && style->height.unit == N_SCALE && style->height.value > 0 &&
++		style->height.value <= COVE_LABEL_LIMIT)
++		wrap = direction == COVE_LABEL_RL ? COVE_COLUMNS_RL : COVE_COLUMNS_LR;
++	if (single_text_child(node))
++	{
++		const char *text = single_text_child(node);
++		if (vertical && label_text(text, 1, limit, 0))
++			return direction;
++		if (wrap && passage_text(text, vertical))
++			return wrap;
++		if (label_text(text, vertical, limit, 0))
++			return direction;
++		if (!wrap || style->white_space != WS_NORMAL || !strpbrk(text, " \r\t\n"))
++			return COVE_LABEL_RESET;
++	}
++	if (simple_label(node, vertical, limit))
++		return direction;
++
++	runs->capacity = label_bytes(node, 0);
++	if (!runs->capacity || (!wrap && runs->capacity > limit * 8))
++		return COVE_LABEL_RESET;
++	if (runs->capacity > g->label_capacity)
++	{
++		g->label_text = fz_realloc(ctx, g->label_text, runs->capacity + 1);
++		g->label_fonts = fz_realloc(ctx, g->label_fonts, runs->capacity * sizeof(fz_font *));
++		g->label_capacity = runs->capacity;
++	}
++	runs->text = g->label_text;
++	runs->fonts = g->label_fonts;
++	runs->collapse = wrap && style->white_space == WS_NORMAL;
++	runs->bytes = runs->count = 0;
++	if (collect_label(ctx, g, node, match, style->font, runs, vertical, wrap ? INT_MAX : limit, 0) &&
++		runs->segments > 0)
++	{
++		if (runs->collapse && runs->bytes && runs->text[runs->bytes - 1] == ' ')
++		{
++			runs->text[--runs->bytes] = 0;
++			--runs->count;
++		}
++		if (!runs->bytes || runs->text[runs->bytes - 1] == '\n')
++		{
++			runs->segments = 0;
++			return COVE_LABEL_RESET;
++		}
++		if (wrap && (runs->collapse || passage_text(runs->text, vertical)) &&
++			(!vertical || !label_text(runs->text, vertical, limit, 0)))
++			return wrap;
++		if (label_text(runs->text, vertical, limit, 0))
++			return direction;
++	}
++	runs->segments = 0;
++	return COVE_LABEL_RESET;
++}
++
++static int combined_text_mode(fz_css_match *match, fz_xml *parent, int is_inline)
++{
++	fz_css_value *mode = match ? match->value[PRO_WRITING_MODE] : NULL;
++	if (is_inline && mode && !mode->next && !fz_strcasecmp(mode->data, "horizontal-tb"))
++		return 0; /* Horizontal labels were handled by inline_label_mode. */
++	for (; match; match = match->up)
++	{
++		fz_css_value *value = match->value[PRO_TEXT_COMBINE_UPRIGHT];
++		if (!value || !fz_strcasecmp(value->data, "inherit"))
++			continue;
++		if (!fz_strcasecmp(value->data, "digits"))
++		{
++			fz_css_value *limit = value->next;
++			if (!limit)
++				return 2;
++			if (limit->type == CSS_NUMBER && !limit->next && strlen(limit->data) == 1 &&
++				limit->data[0] >= '2' && limit->data[0] <= '4')
++				return limit->data[0] - '0';
++		}
++		if (is_inline && !value->next && (!fz_strcasecmp(value->data, "all") ||
++			!fz_strcasecmp(value->data, "horizontal")))
++		{
++			const char *s = single_text_child(parent);
++			if (s && *s && strlen(s) <= 4 &&
++				strspn(s, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") == strlen(s))
++				return -1;
++		}
++		break;
++	}
++	return 0;
++}
++
++static void gen2_children(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *root_node, fz_css_match *root_match, const cove_styled_label *styled)
++{
++	fz_xml *node;
+ 	const char *tag, *content;
+ 	fz_css_match match;
+ 	fz_css_style style;
+@@ -1583,7 +2268,30 @@
+ 		}
+ 	}
+ 
+-	for (node = fz_xml_down(root_node); node; node = fz_xml_next(node))
++	if (styled)
++	{
++		g->styled = styled;
++		g->styled_offset = 0;
++		g->combine = root_box->label_mode;
++		generate_text(ctx, root_box, styled->text, g->markup_lang, g);
++		g->combine = 0;
++		g->styled = NULL;
++	}
++	else if (root_box->type == BOX_INLINE && fz_xml_is_tag(root_node, "ruby") && simple_ruby(root_node))
++	{
++		g->ruby_after = ruby_after_baseline(root_match, g->vertical);
++		node = ruby_part(fz_xml_down(root_node));
++		while (node)
++		{
++			const char *base = fz_xml_is_tag(node, "rb") ? single_text_child(node) : fz_xml_text(node);
++			node = ruby_part(fz_xml_next(node));
++			g->ruby = single_text_child(node);
++			generate_text(ctx, root_box, base, g->markup_lang, g);
++			g->ruby = NULL;
++			node = ruby_part(fz_xml_next(node));
++		}
++	}
++	else for (node = fz_xml_down(root_node); node; node = fz_xml_next(node))
+ 	{
+ 		tag = fz_xml_tag(node);
+ 		if (tag)
+@@ -1636,7 +2344,15 @@
+ 		}
+ 		else
+ 		{
++			fz_html_box *owner = root_box;
++			while (owner && owner->type == BOX_INLINE && !owner->label_mode)
++				owner = owner->up;
++			if (owner && owner->type == BOX_INLINE && owner->label_mode < 0)
++				g->combine = owner->label_mode;
++			else if (g->vertical)
++				g->combine = combined_text_mode(root_match, root_node, root_box->type == BOX_INLINE);
+ 			gen2_text(ctx, g, root_box, node);
++			g->combine = 0;
+ 		}
+ 	}
+ 
+@@ -1840,7 +2556,7 @@
+ 		else
+ 		{
+ 			/* Must be text */
+-			len = fz_utflen(data->flow->content.text);
++			len = (data->flow->vertical_label || data->flow->horizontal_run) ? 1 : fz_utflen(data->flow->content.text);
+ 			if (len > fragment_len)
+ 			{
+ 				/* We need to split this flow box */
+@@ -1879,8 +2595,10 @@
+ 			switch (end->type)
+ 			{
+ 			case FLOW_WORD:
+-				len = fz_utflen(end->content.text);
+-				text = end->content.text;
++				/* The outer bidi pass must not split a label at script changes.
++				 * Only its temporary buffer sees the object replacement character. */
++				text = (end->vertical_label || end->horizontal_run) ? "\xef\xbf\xbc" : end->content.text;
++				len = fz_utflen(text);
+ 				break;
+ 			case FLOW_SPACE:
+ 				len = 1;
+@@ -2126,6 +2844,8 @@
+ 	fz_css_match root_match, match;
+ 	struct genstate g = {0};
+ 
++	fz_var(g);
++
+ 	g.pool = NULL;
+ 	g.set = set;
+ 	g.zip = zip;
+@@ -2234,6 +2954,11 @@
+ 		display = fz_get_css_match_display(&match);
+ 		gen2_tag(ctx, &g, tree->root, root, &match, display, &style);
+ 
++		if (metadata)
++		{
++			metadata->vertical = g.vertical;
++			metadata->has_vertical_label = g.has_vertical_label;
++		}
+ 		detect_directionality(ctx, g.pool, tree->root);
+ 
+ 		if (g.is_fb2)
+@@ -2301,6 +3026,8 @@
+ 	}
+ 	fz_always(ctx)
+ 	{
++		fz_free(ctx, g.label_text);
++		fz_free(ctx, g.label_fonts);
+ 		drop_table_styles(ctx, &g.tab_styles);
+ 		fz_drop_tree(ctx, g.images, (void(*)(fz_context*,void*))fz_drop_image);
+ 		fz_drop_css(ctx, g.css);
+@@ -2418,7 +3145,7 @@
+ fz_parse_html_tree(fz_context *ctx,
+ 	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
+ 	int try_xml, int try_html5, fz_html_tree *tree, fz_html_metadata *metadata, fz_html_flavor flavor,
+-	int publisher_css,
++	int publisher_css, const char *language,
+ 	float *meta_w,
+ 	float *meta_h
+ )
+@@ -2434,8 +3161,14 @@
+ 		patch_mobi_html(ctx, xml->u.doc.pool, fz_xml_root(xml));
+ 
+ 	fz_try(ctx)
++	{
++		fz_xml *root = fz_xml_root(xml);
++		if (language && root && fz_xml_is_tag(root, "html") &&
++			!fz_xml_att(root, "lang") && !fz_xml_att(root, "xml:lang"))
++			fz_xml_add_att(ctx, xml->u.doc.pool, root, "lang", language);
+ 		xml_to_boxes(ctx, set, zip, base_uri, user_css, xml, tree, metadata, flavor, publisher_css,
+ 			meta_w, meta_h);
++	}
+ 	fz_always(ctx)
+ 		fz_drop_xml(ctx, xml);
+ 	fz_catch(ctx)
+@@ -2467,9 +3200,9 @@
+ }
+ 
+ fz_html *
+-fz_parse_html(fz_context *ctx,
++cove_parse_html(fz_context *ctx,
+ 	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
+-	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css)
++	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css, const char *language)
+ {
+ 	fz_html *html = fz_new_derived_html_tree(ctx, fz_html, fz_drop_html_imp);
+ 
+@@ -2481,7 +3214,7 @@
+ 	html->layout_em = 0;
+ 
+ 	fz_try(ctx)
+-		fz_parse_html_tree(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, &html->tree, &html->metadata, flavor, publisher_css,
++		fz_parse_html_tree(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, &html->tree, &html->metadata, flavor, publisher_css, language,
+ 			&html->meta_w, &html->meta_h);
+ 	fz_catch(ctx)
+ 	{
+@@ -2490,6 +3223,14 @@
+ 	}
+ 
+ 	return html;
++}
++
++fz_html *
++fz_parse_html(fz_context *ctx,
++	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
++	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css)
++{
++	return cove_parse_html(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, flavor, publisher_css, NULL);
+ }
+ 
+ typedef struct
