@@ -11,16 +11,17 @@
  	epub_accelerator *accel;
  	uint32_t user_css_sum; /* cached checksum of current user_css */
  
-@@ -76,6 +78,8 @@
+@@ -76,6 +78,9 @@
  	epub_document *doc;
  	char *path;
  	int number;
 +	int fixed;
 +	const char *notice;
++	fz_rect page_bounds;
  };
  
  struct epub_page
-@@ -85,6 +89,10 @@
+@@ -85,6 +90,10 @@
  	int number;
  	fz_html *html;
  };
@@ -31,7 +32,7 @@
  
  static uint32_t
  checksum_css(fz_context *ctx, const char *css)
-@@ -177,6 +185,8 @@
+@@ -177,6 +186,8 @@
  
  static int count_laid_out_pages(fz_html *html)
  {
@@ -40,7 +41,7 @@
  	if (html->tree.root->s.layout.b > 0)
  		return ceilf(html->tree.root->s.layout.b / html->page_h);
  	return 1;
-@@ -243,15 +253,23 @@
+@@ -243,15 +254,23 @@
  			{
  				float y;
  				fz_html *html = epub_get_laid_out_html(ctx, doc, ch);
@@ -69,7 +70,7 @@
  				}
  			}
  			return fz_make_link_dest_xyz(i, 0, 0, 0, 0);
-@@ -453,6 +471,10 @@
+@@ -453,6 +472,10 @@
  	return ch;
  }
  
@@ -80,7 +81,7 @@
  static fz_html *
  epub_parse_chapter(fz_context *ctx, epub_document *doc, epub_chapter *ch)
  {
-@@ -461,6 +483,8 @@
+@@ -461,6 +484,8 @@
  	char base_uri[2048];
  	fz_html *html;
  
@@ -89,7 +90,7 @@
  	/* Look for one we made earlier */
  	html = fz_find_html(ctx, doc, ch->number);
  	if (html)
-@@ -468,11 +492,33 @@
+@@ -468,11 +493,33 @@
  
  	fz_dirname(base_uri, ch->path, sizeof base_uri);
  
@@ -125,7 +126,19 @@
  	fz_always(ctx)
  		fz_drop_buffer(ctx, buf);
  	fz_catch(ctx)
-@@ -487,7 +533,13 @@
+@@ -484,10 +531,26 @@
++static fz_rect
++cove_html_bounds(fz_html *html)
++{
++	fz_rect bbox = { 0, 0,
++		html->page_w + html->page_margin[L] + html->page_margin[R],
++		html->page_h + html->page_margin[T] + html->page_margin[B] };
++	return fz_transform_rect(bbox, cove_page_matrix(html));
++}
++
+ static fz_html *
+ epub_get_laid_out_html(fz_context *ctx, epub_document *doc, epub_chapter *ch)
+ {
  	fz_html *html = epub_parse_chapter(ctx, doc, ch);
  	fz_try(ctx)
  	{
@@ -138,17 +151,19 @@
 +		else
 +			fz_layout_html(ctx, html, doc->super.layout_w, doc->super.layout_h, doc->super.layout_em);
  		accelerate_chapter(ctx, doc, ch, html);
++		ch->page_bounds = cove_html_bounds(html);
  	}
  	fz_catch(ctx)
-@@ -515,6 +567,7 @@
- 	bbox.y0 = 0;
- 	bbox.x1 = html->page_w + html->page_margin[L] + html->page_margin[R];
- 	bbox.y1 = html->page_h + html->page_margin[T] + html->page_margin[B];
-+	bbox = fz_transform_rect(bbox, cove_page_matrix(html));
+@@ -514,7 +577,4 @@
+-	bbox.x0 = 0;
+-	bbox.y0 = 0;
+-	bbox.x1 = html->page_w + html->page_margin[L] + html->page_margin[R];
+-	bbox.y1 = html->page_h + html->page_margin[T] + html->page_margin[B];
++	bbox = cove_html_bounds(html);
  	fz_drop_html(ctx, html);
  	return bbox;
  }
-@@ -524,7 +577,10 @@
+@@ -524,7 +584,10 @@
  {
  	epub_page *page = (epub_page*)page_;
  
@@ -160,7 +175,7 @@
  }
  
  static fz_link *
-@@ -533,7 +589,11 @@
+@@ -533,7 +596,11 @@
  	epub_page *page = (epub_page*)page_;
  	epub_chapter *ch = page->ch;
  
@@ -173,7 +188,7 @@
  }
  
  static fz_bookmark
-@@ -569,6 +629,7 @@
+@@ -569,6 +636,7 @@
  		ch = doc->spine[i];
  		html = epub_get_laid_out_html(ctx, doc, ch);
  		p = fz_lookup_html_bookmark(ctx, html, mark);
@@ -181,7 +196,7 @@
  		fz_drop_html(ctx, html);
  		if (p != -1)
  			return fz_make_location(i, p);
-@@ -645,6 +706,7 @@
+@@ -645,6 +713,7 @@
  	fz_drop_outline(ctx, doc->outline);
  	fz_free(ctx, doc->dc_title);
  	fz_free(ctx, doc->dc_creator);
@@ -189,7 +204,7 @@
  	fz_drop_html(ctx, doc->most_recent_html);
  	fz_purge_stored_html(ctx, doc);
  }
-@@ -681,6 +743,26 @@
+@@ -681,6 +750,26 @@
  	return fz_cleanname(fz_urldecode(path));
  }
  
@@ -216,7 +231,7 @@
  static const char *
  rel_path_from_prop(fz_xml *manifest, const char *prop)
  {
-@@ -691,7 +773,7 @@
+@@ -691,7 +780,7 @@
  	while (item)
  	{
  		const char *id = fz_xml_att(item, "properties");
@@ -225,7 +240,7 @@
  			return fz_xml_att(item, "href");
  		item = fz_xml_find_next(item, "item");
  	}
-@@ -877,7 +959,9 @@
+@@ -877,7 +966,9 @@
  		fz_dirname(base_uri, path, sizeof base_uri);
  		buf = fz_read_archive_entry(ctx, zip, path);
  		nav_doc = fz_parse_xml(ctx, buf, 0);
@@ -236,7 +251,7 @@
  		if (nav)
  			doc->outline = epub_parse_nav_imp(ctx, doc, fz_xml_find_down(nav, "ol"), base_uri, 0);
  	}
-@@ -1058,6 +1142,26 @@
+@@ -1058,6 +1149,26 @@
  	return fz_read_archive_entry(ctx, zip, "META-INF/container.xml");
  }
  
@@ -263,7 +278,7 @@
  static void
  epub_parse_header(fz_context *ctx, epub_document *doc)
  {
-@@ -1071,6 +1175,7 @@
+@@ -1071,6 +1182,7 @@
  	char base_uri[2048];
  	const char *full_path;
  	const char *version;
@@ -271,7 +286,7 @@
  	char ncx[2048], s[2048];
  	char *prefixed_full_path = NULL;
  	size_t prefix_len;
-@@ -1131,6 +1236,9 @@
+@@ -1131,6 +1243,9 @@
  
  		/* parse OPF to find NCX and spine */
  
@@ -281,7 +296,7 @@
  		buf = fz_read_archive_entry(ctx, zip, prefixed_full_path);
  		content_opf = fz_parse_xml(ctx, buf, 0);
  		fz_drop_buffer(ctx, buf);
-@@ -1138,26 +1246,43 @@
+@@ -1138,26 +1253,43 @@
  
  		package = fz_xml_find(fz_xml_root(content_opf), "package");
  		version = fz_xml_att(package, "version");
@@ -333,7 +348,7 @@
  		}
  
  		// count number of chapters
-@@ -1181,7 +1306,20 @@
+@@ -1181,7 +1313,20 @@
  			{
  				fz_try(ctx)
  				{
@@ -354,7 +369,7 @@
  					i++;
  				}
  				fz_catch(ctx)
-@@ -1304,6 +1442,12 @@
+@@ -1304,6 +1449,12 @@
  	return (fz_document*)doc;
  }
  

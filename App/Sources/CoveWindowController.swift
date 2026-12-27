@@ -97,17 +97,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     private var pageSizing = CoveEPUBPageSize.adaptiveWidth
     private var appliedSizing = CoveEPUBPageSize.adaptiveWidth
 
-    init(documentURL: URL, history: CoveReadingHistory?) throws {
-        self.history = history
-        self.documentURL = documentURL
-        let pagination = try CovePagination(url: documentURL)
-        let openedDocument = pagination.document
-        coreDocument = openedDocument
-        let sizes = pagination.sizes
-        scheduler = CoveRenderScheduler(documentURL: documentURL, workerCount: 2,
-                                        reflowLayout: openedDocument.reflowLayout)
-        searchSession = CoveSearchSession(documentURL: documentURL, reflowLayout: openedDocument.reflowLayout)
-
+    static func makeWindow(for documentURL: URL) -> CoveWindow {
         let window = CoveWindow(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -121,6 +111,18 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         window.isRestorable = false
         window.minSize = NSSize(width: 480, height: 360)
         window.center()
+        return window
+    }
+
+    init(documentURL: URL, history: CoveReadingHistory?, window: CoveWindow, pagination: CovePagination) {
+        self.history = history
+        self.documentURL = documentURL
+        let openedDocument = pagination.document
+        coreDocument = openedDocument
+        let sizes = pagination.sizes
+        scheduler = CoveRenderScheduler(source: openedDocument.workerSource, workerCount: 2)
+        searchSession = CoveSearchSession(source: openedDocument.workerSource)
+
         super.init(window: window)
         window.delegate = self
         window.keyHandlerOwner = self
@@ -805,7 +807,6 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     private func installPagination(_ pagination: CovePagination) {
         let replacement = pagination.document
         let sizes = pagination.sizes
-        let layout = replacement.reflowLayout
         // Capture the latest viewport after preparation, including intervening scrolls.
         func relocate(_ position: CoveReadingPosition) -> CoveReadingPosition {
             anchorCurrentLayout(position).resolved(in: replacement) { sizes[$0].height }
@@ -839,8 +840,8 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         thumbnails?.removeFromSuperview()
         thumbnails = nil
         coreDocument = replacement
-        scheduler = CoveRenderScheduler(documentURL: documentURL, workerCount: 2, reflowLayout: layout)
-        searchSession = CoveSearchSession(documentURL: documentURL, reflowLayout: layout)
+        scheduler = CoveRenderScheduler(source: replacement.workerSource, workerCount: 2)
+        searchSession = CoveSearchSession(source: replacement.workerSource)
         scrollView.readingView.configure(basePageSizes: sizes)
         restorePosition(target, focusReader: false)
         reloadBookmarks()
@@ -1187,8 +1188,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     private func makeThumbnails() -> CoveThumbnailView {
-        let view = CoveThumbnailView(url: documentURL, sizes: scrollView.readingView.basePageSizes,
-                                     reflowLayout: coreDocument.reflowLayout)
+        let view = CoveThumbnailView(source: coreDocument.workerSource, sizes: scrollView.readingView.basePageSizes)
         view.onSelect = { [weak self] page in
             self?.stopAutoScroll()
             self?.scrollToPage(page)

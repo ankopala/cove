@@ -32,7 +32,9 @@ def measure(cove, document, count, desktop, query=None):
         if metrics["launch_to_screen_ms"] < metrics["launch_callback_ms"] + metrics["open_to_screen_ms"]:
             raise ValueError(metrics)
     elif query:
-        if (min(metrics["pages"], metrics["narrow_pages"]) <= 0
+        stages = metrics["open_ms"] + metrics["sizes_ms"] + metrics["first_render_ms"]
+        if (not math.isclose(stages, metrics["open_to_bitmap_ms"], abs_tol=1e-6)
+                or min(metrics["pages"], metrics["narrow_pages"]) <= 0
                 or metrics["process_to_bitmap_ms"] < metrics["open_to_bitmap_ms"]):
             raise ValueError(metrics)
     elif (metrics["pages"] != count or metrics["process_to_bitmap_ms"] < metrics["open_to_bitmap_ms"]

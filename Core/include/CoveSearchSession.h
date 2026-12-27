@@ -17,7 +17,8 @@ typedef void (^CoveSearchCompletion)(NSUInteger generation,
 
 - (instancetype)initWithDocumentURL:(NSURL *)url;
 - (instancetype)initWithDocumentURL:(NSURL *)url
-                       reflowLayout:(CoveReflowLayout)layout NS_DESIGNATED_INITIALIZER;
+                       reflowLayout:(CoveReflowLayout)layout;
+- (instancetype)initWithSource:(CoveDocumentSource *)source NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 

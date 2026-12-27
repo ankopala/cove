@@ -15,6 +15,10 @@ struct CovePagination {
         } catch CocoaError.userCancelled {
             throw CancellationError()
         }
+        try self.init(document: opened, cancelled: cancelled)
+    }
+
+    init(document opened: CoveDocument, cancelled: (() -> Bool)? = nil) throws {
         guard opened.pageCount > 0 else {
             throw NSError(domain: "com.ankopala.cove.reader", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "The document has no pages."])
@@ -27,6 +31,42 @@ struct CovePagination {
             return size
         }
         document = opened
+    }
+}
+
+// Bound concurrent first opens across tabs, independently of each reader's reflow queue.
+final class CoveEPUBOpener {
+    private var pending: [URL: BlockOperation] = [:]
+    private let queue: OperationQueue
+
+    init(queue: OperationQueue = OperationQueue()) {
+        self.queue = queue
+        queue.name = "CoveEPUBOpener"
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+    }
+
+    func cancel(_ url: URL) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        pending.removeValue(forKey: url)?.cancel()
+    }
+
+    func open(_ url: URL, completion: @escaping (Result<CovePagination, Error>) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        cancel(url)
+        let work = BlockOperation()
+        pending[url] = work
+        work.addExecutionBlock { [weak self, weak work] in
+            guard let work, !work.isCancelled else { return }
+            let result = Result { try CovePagination(url: url) { work.isCancelled } }
+            guard !work.isCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pending[url] === work else { return }
+                self.pending[url] = nil
+                completion(result)
+            }
+        }
+        queue.addOperation(work)
     }
 }
 

@@ -2,9 +2,12 @@ import AppKit
 import Darwin
 import UniformTypeIdentifiers
 
-final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
+final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
     private let recentMenu = NSMenu(title: "Open Recent")
     private let bookmarkMenu = NSMenu(title: "Bookmarks")
+    private let opener = CoveEPUBOpener()
+    private var opening: [URL: CoveWindow] = [:]
+    private var afterOpening: (() -> Void)?
     private var windowControllers: [CoveWindowController] = []
     private var history: CoveReadingHistory? = .user
     private let nightItem = NSMenuItem(title: "Night Reading", action: #selector(toggleNight(_:)), keyEquivalent: "n")
@@ -50,13 +53,19 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
         for path in paths {
             open(url: URL(fileURLWithPath: path))
         }
-        if paths.isEmpty && windowControllers.isEmpty {
+        if paths.isEmpty && windowControllers.isEmpty && opening.isEmpty {
             restoreSession()
         }
-        if windowControllers.isEmpty {
+        if windowControllers.isEmpty && opening.isEmpty {
             showWelcomeWindow()
         }
         NSApp.activate(ignoringOtherApps: true)
+        guard isReaderTest else { return }
+        if opening.isEmpty { runReaderTests(paths: paths) }
+        else { afterOpening = { [weak self] in self?.runReaderTests(paths: paths) } }
+    }
+
+    private func runReaderTests(paths: [String]) {
         if CommandLine.arguments.contains("--reader-layout-test") {
             let passed = runLayoutTest()
             print(passed ? "Layout test passed." : "Layout test failed.")
@@ -504,20 +513,24 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
     private func sessionGroups() -> [CoveTabGroup] {
         var seen = Set<ObjectIdentifier>()
         var groups: [CoveTabGroup] = []
-        let windows = windowControllers.compactMap { $0.window }
+        let windows = windowControllers.compactMap { $0.window } + Array(opening.values)
+        func path(for window: NSWindow) -> String? {
+            (window.windowController as? CoveWindowController)?.documentURL.path ??
+                opening.first(where: { $0.value === window })?.key.path
+        }
         // orderedWindows can omit hidden tabs and minimized windows.
         for window in NSApp.orderedWindows + windows {
-            guard window.windowController is CoveWindowController,
+            guard path(for: window) != nil,
                   !seen.contains(ObjectIdentifier(window)) else { continue }
             let tabs = window.tabbedWindows ?? [window]
             let paths = tabs.compactMap { tab -> String? in
-                guard let reader = tab.windowController as? CoveWindowController,
+                guard let path = path(for: tab),
                       seen.insert(ObjectIdentifier(tab)).inserted else { return nil }
-                return reader.documentURL.path
+                return path
             }
             guard let first = paths.first else { continue }
-            let selected = (window.tabGroup?.selectedWindow ?? window).windowController as? CoveWindowController
-            groups.append(CoveTabGroup(paths: paths, selected: selected?.documentURL.path ?? first))
+            let selected = path(for: window.tabGroup?.selectedWindow ?? window)
+            groups.append(CoveTabGroup(paths: paths, selected: selected ?? first))
         }
         return groups.reversed()
     }
@@ -538,6 +551,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for url in opening.keys { opener.cancel(url) }
         saveSession()
     }
 
@@ -565,15 +579,22 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
         open(url: URL(fileURLWithPath: filename))
     }
 
+    private var activeReaderWindow: NSWindow? {
+        for window in [NSApp.keyWindow, NSApp.mainWindow].compactMap({ $0 }) {
+            if window.windowController is CoveWindowController || opening.values.contains(where: { $0 === window }) {
+                return window
+            }
+        }
+        return windowControllers.last?.window ?? opening.values.first
+    }
+
     private var activeReader: CoveWindowController? {
-        (NSApp.keyWindow?.windowController as? CoveWindowController)
-            ?? (NSApp.mainWindow?.windowController as? CoveWindowController)
-            ?? windowControllers.last
+        activeReaderWindow?.windowController as? CoveWindowController
     }
 
     @discardableResult
     private func open(url: URL) -> Bool {
-        openReader(url: url, beside: activeReader?.window) != nil
+        openReader(url: url, beside: activeReaderWindow) != nil
     }
 
     @discardableResult
@@ -584,41 +605,117 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
             if !restoring && !isReaderTest { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
             return existing
         }
-        do {
-            let controller = try CoveWindowController(documentURL: url, history: history)
-            controller.applyPreferences(preferences)
-            guard let window = controller.window else { return nil }
-            controller.onNewTab = { [weak self] in self?.openPanel(nil) }
-            controller.onOpenFile = { [weak self, weak window] url in
-                self?.openReader(url: url, beside: window)
-            }
-            controller.onClose = { [weak self] closed in
-                self?.windowControllers.removeAll { $0 === closed }
-            }
-            windowControllers.append(controller)
-            anchor?.addTabbedWindow(window, ordered: .above)
-            controller.showWindow(nil)
+        if let window = opening[url] {
             window.makeKeyAndOrderFront(nil)
-            welcomeWindow?.close()
-            welcomeWindow = nil
+            return window
+        }
+        if url.pathExtension.lowercased() == "epub" && !usesTemporaryHistory &&
+            !CommandLine.arguments.contains("--reader-benchmark") {
+            let window = CoveWindowController.makeWindow(for: url)
+            opening[url] = window
+            window.delegate = self
+            window.title = url.lastPathComponent
+            let spinner = NSProgressIndicator()
+            spinner.style = .spinning
+            spinner.startAnimation(nil)
+            let label = NSTextField(labelWithString: "Opening EPUB…")
+            let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelOpen(_:)))
+            cancel.keyEquivalent = "\u{1b}"
+            let stack = NSStackView(views: [spinner, label, cancel])
+            stack.orientation = .vertical
+            stack.spacing = 12
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            let content = NSView()
+            window.contentView = content
+            content.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                stack.centerYAnchor.constraint(equalTo: content.centerYAnchor)
+            ])
+            show(window, beside: anchor)
+            opener.open(url) { [weak self, weak window] result in
+                guard let self, let window, self.opening[url] === window else { return }
+                self.opening[url] = nil
+                defer { self.finishOpeningIfIdle() }
+                switch result {
+                case .success(let pagination):
+                    self.install(pagination, url: url, window: window, restoring: restoring).start()
+                case .failure(let error):
+                    window.delegate = nil
+                    if self.opening.isEmpty && self.windowControllers.isEmpty { self.showWelcomeWindow() }
+                    window.close()
+                    self.reportOpenError(error, url: url, restoring: restoring)
+                }
+            }
+            return window
+        }
+        do {
+            let pagination = try CovePagination(url: url)
+            let window = CoveWindowController.makeWindow(for: url)
+            let controller = install(pagination, url: url, window: window, restoring: restoring)
+            show(window, beside: anchor)
             controller.start()
-            if !restoring && !isReaderTest { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
             return window
         } catch {
-            if CommandLine.arguments.contains("--reader-benchmark") {
-                fputs("Benchmark open failed: \(error.localizedDescription)\n", stderr)
-                return nil
-            }
-            if restoring {
-                NSLog("Cove skipped an unavailable tab: %@", error.localizedDescription)
-                return nil
-            }
+            reportOpenError(error, url: url, restoring: restoring)
+            return nil
+        }
+    }
+
+    @objc private func cancelOpen(_ sender: NSButton) {
+        guard let window = sender.window, opening.values.contains(where: { $0 === window }) else { return }
+        if opening.count == 1 && windowControllers.isEmpty { showWelcomeWindow() }
+        window.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? CoveWindow,
+              let url = opening.first(where: { $0.value === window })?.key else { return }
+        opening[url] = nil
+        opener.cancel(url)
+        finishOpeningIfIdle()
+    }
+
+    private func finishOpeningIfIdle() {
+        guard opening.isEmpty, let action = afterOpening else { return }
+        afterOpening = nil
+        action()
+    }
+
+    private func show(_ window: CoveWindow, beside anchor: NSWindow?) {
+        anchor?.addTabbedWindow(window, ordered: .above)
+        window.makeKeyAndOrderFront(nil)
+        welcomeWindow?.close()
+        welcomeWindow = nil
+    }
+
+    private func install(_ pagination: CovePagination, url: URL, window: CoveWindow,
+                         restoring: Bool) -> CoveWindowController {
+        let controller = CoveWindowController(documentURL: url, history: history, window: window, pagination: pagination)
+        controller.applyPreferences(preferences)
+        controller.onNewTab = { [weak self] in self?.openPanel(nil) }
+        controller.onOpenFile = { [weak self, weak window] url in
+            self?.openReader(url: url, beside: window)
+        }
+        controller.onClose = { [weak self] closed in
+            self?.windowControllers.removeAll { $0 === closed }
+        }
+        windowControllers.append(controller)
+        if !restoring && !isReaderTest { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
+        return controller
+    }
+
+    private func reportOpenError(_ error: Error, url: URL, restoring: Bool) {
+        if isReaderTest {
+            fputs("Reader test open failed: \(error.localizedDescription)\n", stderr)
+        } else if restoring {
+            NSLog("Cove skipped an unavailable tab: %@", error.localizedDescription)
+        } else {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Cove could not open \(url.lastPathComponent)"
             alert.informativeText = error.localizedDescription
             alert.runModal()
-            return nil
         }
     }
 
@@ -680,7 +777,7 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
             "jpg", "jpeg", "png", "tiff", "tif", "gif", "bmp", "webp"
         ]
         panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
-        var anchor = activeReader?.window
+        var anchor = activeReaderWindow
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
             if let window = openReader(url: url, beside: anchor) { anchor = window }

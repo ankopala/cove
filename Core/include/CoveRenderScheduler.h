@@ -16,7 +16,8 @@ typedef void (^CoveRenderCompletion)(NSInteger pageIndex,
                         workerCount:(NSUInteger)workerCount;
 - (instancetype)initWithDocumentURL:(NSURL *)url
                         workerCount:(NSUInteger)workerCount
-                       reflowLayout:(CoveReflowLayout)layout NS_DESIGNATED_INITIALIZER;
+                       reflowLayout:(CoveReflowLayout)layout;
+- (instancetype)initWithSource:(CoveDocumentSource *)source workerCount:(NSUInteger)workerCount NS_DESIGNATED_INITIALIZER;
 
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;

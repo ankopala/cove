@@ -8,6 +8,7 @@ enum PageViewTests {
         testPinchContinuity()
         try testPageProgression()
         try testVerticalText()
+        try testBackgroundOpen()
         try testReflow()
         try testEPUBStyles()
         try testChineseTypography()
@@ -288,6 +289,45 @@ enum PageViewTests {
         print("EPUB page progression, menu direction and spread order passed.")
     }
 
+    @MainActor static func testBackgroundOpen() throws {
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        let other = URL(fileURLWithPath: CommandLine.arguments[3])
+        let missing = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".epub")
+        let queue = OperationQueue()
+        let opener = CoveEPUBOpener(queue: queue)
+        func stale(_: Result<CovePagination, Error>) { fatalError("Cancelled book delivered") }
+
+        queue.isSuspended = true
+        opener.open(url, completion: stale)
+        opener.cancel(url)
+        queue.isSuspended = false
+        opener.open(url, completion: stale)
+        // The old callback is now on the main queue, but has not run yet.
+        queue.waitUntilAllOperationsAreFinished()
+        opener.cancel(url)
+        var results = [URL: Result<CovePagination, Error>]()
+        for book in [url, other, missing] {
+            opener.open(book) { result in
+                precondition(Thread.isMainThread && results[book] == nil)
+                results[book] = result
+            }
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while results.count < 3 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard case .failure? = results[missing] else { fatalError("Missing EPUB did not fail") }
+        for book in [url, other] {
+            let opened = try results[book]!.get()
+            let direct = try CovePagination(url: book)
+            precondition(opened.sizes == direct.sizes)
+            let image = try opened.document.renderPage(at: 0, scale: 1, rotation: 0)
+            let reference = try direct.document.renderPage(at: 0, scale: 1, rotation: 0)
+            precondition(CFEqual(image.dataProvider!.data!, reference.dataProvider!.data!))
+        }
+        print("Background EPUB open passed: cancellation, reopen, concurrent books, failure and first bitmap.")
+    }
+
     @MainActor static func testReflow() throws {
         let url = URL(fileURLWithPath: CommandLine.arguments[2])
         let initial = CoveDefaultReflowLayout
@@ -325,8 +365,21 @@ enum PageViewTests {
             }
             let book = try CovePagination(url: url, layout: target)
             precondition(book.sizes.first == target.pageSize)
+            let worker = try CoveDocument(source: book.document.workerSource, cancelled: nil)
+            let copy = try CovePagination(document: worker)
+            precondition(copy.sizes == book.sizes && worker.reflowLayout.matches(target))
         }
 
+        // A worker may start after another file has replaced the open book.
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".epub")
+        try FileManager.default.copyItem(at: url, to: temp)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let originalBook = try CoveDocument(contentsOf: temp)
+        let replacement = URL(fileURLWithPath: CommandLine.arguments[3])
+        try Data(contentsOf: replacement).write(to: temp, options: .atomic)
+        let fresh = try CoveDocument(contentsOf: temp)
+        let reopened = try CoveDocument(source: originalBook.workerSource, cancelled: nil)
+        precondition(originalBook.pageCount != fresh.pageCount && reopened.pageCount == fresh.pageCount)
 
         let queue = OperationQueue()
         let coordinator = CoveEPUBReflow(queue: queue)
@@ -525,7 +578,7 @@ enum PageViewTests {
         let sizes = Array(repeating: CGSize(width: 360, height: 220), count: 1000)
         weak var released: CoveThumbnailRenderer?
         autoreleasepool {
-            let renderer = CoveThumbnailRenderer(url: url, sizes: sizes, reflowLayout: CoveDefaultReflowLayout)
+            let renderer = CoveThumbnailRenderer(source: CoveDocumentSource(url: url, layout: CoveDefaultReflowLayout), sizes: sizes)
             released = renderer
             var delivered = [Int]()
             renderer.onImage = { page, _ in delivered.append(page) }

@@ -6,6 +6,7 @@
 #endif
 
 #include <climits>
+#include <sys/stat.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,7 @@ static const fz_locks_context CoveMuPDFLocks = {
 
 // No Objective-C objects with ARC-managed lifetimes are created inside this
 // function. MuPDF's fz_try/fz_catch longjmp must never cross an ARC/Swift frame.
+extern "C" int cove_epub_page_bounds(fz_context *, fz_document *, int, fz_rect *);
 extern "C" int cove_epub_progression_rtl(fz_document *);
 extern "C" void cove_epub_notice(fz_document *, char *, size_t);
 struct cove_labels;
@@ -47,7 +49,53 @@ extern "C" fz_stext_page *cove_page_text(fz_context *, fz_page *, fz_matrix *);
 extern "C" void cove_epub_prepare_search(fz_context *, fz_page *, fz_stext_page *);
 extern "C" int cove_epub_anchor(fz_context *, fz_document *, int *, int64_t *, int *, float *);
 
-static BOOL CoveOpenDocument(const char *path,
+// Keep streams and buffers inside their owning MuPDF context. Only the
+// serialized chapter counts cross thread boundaries.
+static fz_document *CoveOpenIndexed(fz_context *ctx, const char *path,
+                                    const unsigned char *bytes, size_t length)
+{
+    fz_stream *file = NULL, *index = NULL;
+    fz_document *doc = NULL;
+    fz_var(file);
+    fz_var(index);
+    fz_try(ctx) {
+        file = fz_open_file(ctx, path);
+        index = fz_open_memory(ctx, bytes, length);
+        doc = fz_open_accelerated_document_with_stream(ctx, path, file, index);
+    }
+    fz_always(ctx) {
+        fz_drop_stream(ctx, index);
+        fz_drop_stream(ctx, file);
+    }
+    fz_catch(ctx) { fz_rethrow(ctx); }
+    return doc;
+}
+
+static NSData *CoveChapterIndex(fz_context *ctx, fz_document *doc)
+{
+    fz_buffer *buffer = NULL;
+    unsigned char *bytes = NULL;
+    size_t length = 0;
+    fz_var(buffer);
+    fz_try(ctx) {
+        if (fz_document_supports_accelerator(ctx, doc)) {
+            buffer = fz_new_buffer(ctx, 512);
+            // The document handler takes ownership of the output.
+            fz_output_accelerator(ctx, doc, fz_new_output_with_buffer(ctx, buffer));
+            length = fz_buffer_storage(ctx, buffer, &bytes);
+        }
+    }
+    fz_catch(ctx) {
+        fz_report_error(ctx);
+        fz_drop_buffer(ctx, buffer);
+        return nil;
+    }
+    NSData *data = length ? [NSData dataWithBytes:bytes length:length] : nil;
+    fz_drop_buffer(ctx, buffer);
+    return data;
+}
+
+static BOOL CoveOpenDocument(const char *path, const unsigned char *bytes, size_t length,
                              CoveReflowLayout layout,
                              BOOL (^cancelled)(void),
                              fz_context **contextOut,
@@ -77,7 +125,7 @@ static BOOL CoveOpenDocument(const char *path,
     fz_try(context)
     {
         fz_register_document_handlers(context);
-        document = fz_open_document(context, path);
+        document = bytes ? CoveOpenIndexed(context, path, bytes, length) : fz_open_document(context, path);
         // Keep page indices identical across the window, render and search
         // contexts, including after a resize or a reading-history restore.
         if (fz_is_document_reflowable(context, document)) {
@@ -122,7 +170,7 @@ static BOOL CoveOpenDocument(const char *path,
     }
     fz_catch(context)
     {
-        snprintf(errorBuffer, errorBufferSize, "%s", fz_caught_message(context));
+        snprintf(errorBuffer, errorBufferSize, "%s", fz_convert_error(context, NULL));
         fz_drop_document(context, document);
         fz_drop_context(context);
         return NO;
@@ -165,8 +213,11 @@ static BOOL CovePageSize(fz_context *context,
 
     fz_try(context)
     {
-        page = fz_load_page(context, document, (int)index);
-        fz_rect bounds = fz_bound_page(context, page);
+        fz_rect bounds;
+        if (!cove_epub_page_bounds(context, document, (int)index, &bounds)) {
+            page = fz_load_page(context, document, (int)index);
+            bounds = fz_bound_page(context, page);
+        }
         bounds = fz_transform_rect(bounds, fz_rotate((float)rotation));
         width = bounds.x1 - bounds.x0;
         height = bounds.y1 - bounds.y0;
@@ -880,6 +931,39 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     return items;
 }
 
+@interface CoveDocumentSource ()
+@property (nonatomic, readonly) NSURL *url;
+@property (nonatomic, readonly) CoveReflowLayout layout;
+@property (nonatomic, copy) NSData *chapterIndex;
+@end
+
+@implementation CoveDocumentSource {
+    struct stat _identity;
+}
+
+- (instancetype)initWithURL:(NSURL *)url layout:(CoveReflowLayout)layout
+{
+    if ((self = [super init])) {
+        _url = [url copy];
+        _layout = layout;
+        if (url.isFileURL && [url.pathExtension.lowercaseString isEqualToString:@"epub"])
+            stat(url.fileSystemRepresentation, &_identity);
+    }
+    return self;
+}
+
+- (BOOL)matchesFile
+{
+    struct stat now;
+    return S_ISREG(_identity.st_mode) && stat(_url.fileSystemRepresentation, &now) == 0 &&
+        now.st_dev == _identity.st_dev && now.st_ino == _identity.st_ino && now.st_size == _identity.st_size &&
+        now.st_mtimespec.tv_sec == _identity.st_mtimespec.tv_sec &&
+        now.st_mtimespec.tv_nsec == _identity.st_mtimespec.tv_nsec &&
+        now.st_ctimespec.tv_sec == _identity.st_ctimespec.tv_sec &&
+        now.st_ctimespec.tv_nsec == _identity.st_ctimespec.tv_nsec;
+}
+@end
+
 @implementation CoveDocument {
     id<CovePageSource> _alternate;
     fz_context *_context;
@@ -908,6 +992,19 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
                                      cancelled:(BOOL (NS_NOESCAPE ^ _Nullable)(void))cancelled
                                          error:(NSError **)error
 {
+    CoveDocumentSource *source = [[CoveDocumentSource alloc] initWithURL:url layout:layout];
+    self = [self initWithSource:source cancelled:cancelled error:error];
+    if (self && _document && [source matchesFile])
+        source.chapterIndex = CoveChapterIndex(_context, _document);
+    return self;
+}
+
+- (nullable instancetype)initWithSource:(CoveDocumentSource *)source
+                              cancelled:(BOOL (NS_NOESCAPE ^ _Nullable)(void))cancelled
+                                  error:(NSError **)error
+{
+    NSURL *url = source.url;
+    CoveReflowLayout layout = source.layout;
     CGSize size = layout.pageSize;
     CGFloat fontSize = layout.fontSize;
     if (!(size.width >= 100 && size.width <= 4096 && size.height >= 100 && size.height <= 4096 &&
@@ -932,6 +1029,7 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
         return nil;
     }
 
+    _workerSource = source;
     _reflowLayout = layout;
 #ifdef COVE_DJVU
     NSString *extension = url.pathExtension.lowercaseString;
@@ -948,12 +1046,18 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     NSInteger pageCount = 0;
     char errorMessage[2048] = {0};
 
-    BOOL opened = CoveOpenDocument(url.fileSystemRepresentation, layout, cancelled,
-                                   &context,
-                                   &document,
-                                   &pageCount,
-                                   errorMessage,
-                                   sizeof(errorMessage));
+    NSData *index = source.chapterIndex && [source matchesFile] ? source.chapterIndex : nil;
+    BOOL opened = CoveOpenDocument(url.fileSystemRepresentation, (const unsigned char *)index.bytes, index.length,
+                                   layout, cancelled, &context, &document, &pageCount, errorMessage, sizeof(errorMessage));
+    // If the file changed during open or the indexed open failed, retry normally.
+    if (index && pageCount != -1 && (!opened || ![source matchesFile])) {
+        if (opened) {
+            fz_drop_document(context, document);
+            fz_drop_context(context);
+        }
+        opened = CoveOpenDocument(url.fileSystemRepresentation, NULL, 0, layout, cancelled,
+                                  &context, &document, &pageCount, errorMessage, sizeof(errorMessage));
+    }
     if (!opened) {
         if (pageCount == -1) {
             if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil];

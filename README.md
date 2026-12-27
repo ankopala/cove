@@ -419,6 +419,10 @@ Anchors assume unchanged chapter order and content.
 
 The reader passes the same page dimensions, base font size, line spacing,
 margins and first-line indent to its independent rendering, search and thumbnail workers.
+Each worker opens its own MuPDF document using an in-memory index of chapter
+page counts from that layout. Changing layout produces a new index. If the
+file identity, size or timestamps change, workers fall back to normal pagination.
+The index is never written to disk.
 Complex layouts and multilingual typography still need further testing.
 
 Cove reads EPUB 3 `rendition:layout` and spine overrides. A pre-paginated
@@ -439,6 +443,8 @@ malformed expressions use the standard HTML text layout. The MathML
 test checks rendered geometry and text search in generated EPUBs.
 
 To audit a local book, append its path to the `epub_audit.py` command below.
+The audit also compares every cached page size with the bounds of the loaded
+page under both layouts.
 The test compares A5 at 11 pt with a 320 × 480 pt page at 14 pt. It samples
 one eligible internal link per source page and checks Back and Forward
 after remapping the navigation history to the new layout. It also checks
@@ -481,6 +487,14 @@ python3 Tests/CoreTests/epub_navigation.py build/DerivedData/Build/Products/Rele
 P3a groups documents into native macOS tabs. Select multiple files in Open or
 drop another file on a reader. Reopening a path selects its existing tab.
 Use Window → Move Tab to New Window to separate documents.
+
+EPUB files open in a loading tab while Cove paginates up to two books in
+the background. Reopening the same path selects its loading tab. Use Cancel
+or Escape to stop opening a book, or close its tab with ⌘W. Cancelling the
+only pending book with Cancel or Escape returns to the welcome window.
+Session restoration reserves tab positions before pagination finishes.
+Successful opens replace the loading view in place without selecting the
+tab again.
 
 Quit with ⌘Q to save the open groups, tab order and selection to
 `~/Library/Application Support/Cove/session.json`. Starting without a document
@@ -691,7 +705,14 @@ end when the first bitmap returns. The vector case adds 1,000 rectangles per
 page. Pass `--runs N` to change the sample count.
 
 For EPUB, set `BOOK` to a local EPUB path and `TERM` to a search term.
-The first bitmap includes default pagination and page sizing. `reflow_ms`
+`open_ms` includes opening the document and paginating its chapters.
+`sizes_ms` measures collecting page sizes from the chapter bounds computed
+during pagination. These include margins, fixed canvases and vertical text
+transforms. `first_render_ms` measures rendering the first page. These three
+intervals add up to `open_to_bitmap_ms` for each run. After the first bitmap,
+`worker_open_ms` and `unindexed_worker_open_ms` time one additional document
+open with and without the chapter index, respectively. Both check the page
+count and exclude rendering, thread startup and UI work. `reflow_ms`
 measures a second pagination at 320 × 480 pt with 14 pt type while keeping
 the original document open. `search_ms` scans the original pages synchronously
 and counts hits. The script checks that both page counts and the hit count

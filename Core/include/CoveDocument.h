@@ -139,7 +139,14 @@ typedef struct {
 
 FOUNDATION_EXPORT const CoveReflowLayout CoveDefaultReflowLayout;
 
+// Immutable input for independently opened worker documents.
+@interface CoveDocumentSource : NSObject
+- (instancetype)initWithURL:(NSURL *)url layout:(CoveReflowLayout)layout;
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
 @interface CoveDocument : NSObject <CovePageSource>
+@property (nonatomic, readonly) CoveDocumentSource *workerSource;
 @property (nonatomic, readonly) CoveReflowLayout reflowLayout;
 /// True only for an EPUB spine with explicit right-to-left page progression.
 @property (nonatomic, readonly) BOOL epubProgressionRTL;
@@ -156,7 +163,10 @@ FOUNDATION_EXPORT const CoveReflowLayout CoveDefaultReflowLayout;
 - (nullable instancetype)initWithContentsOfURL:(NSURL *)url
                                   reflowLayout:(CoveReflowLayout)layout
                                      cancelled:(BOOL (NS_NOESCAPE ^ _Nullable)(void))cancelled
-                                         error:(NSError **)error NS_DESIGNATED_INITIALIZER;
+                                         error:(NSError **)error;
+- (nullable instancetype)initWithSource:(CoveDocumentSource *)source
+                              cancelled:(BOOL (NS_NOESCAPE ^ _Nullable)(void))cancelled
+                                  error:(NSError **)error NS_DESIGNATED_INITIALIZER;
 - (CoveEPUBAnchor)epubAnchorAtPage:(NSInteger)page y:(CGFloat)y NS_SWIFT_NAME(epubAnchor(page:y:));
 - (CoveEPUBAnchor)resolveEPUBChapter:(NSInteger)chapter offset:(int64_t)offset NS_SWIFT_NAME(resolveEPUB(chapter:offset:));
 

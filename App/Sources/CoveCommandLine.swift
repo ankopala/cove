@@ -66,6 +66,18 @@ enum CoveCommandLine {
         }
     }
 
+    // Compare the cached chapter geometry with a loaded page before rendering.
+    private static func verifyPageSize(_ document: CoveDocument, page: Int, size: CGSize) throws {
+        var error: NSError?
+        let bounds = document.pageBounds(at: page, error: &error)
+        if let error { throw error }
+        guard size == bounds.size else {
+            throw NSError(domain: "CoveAudit", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Page \(page + 1) measured \(size), loaded \(bounds.size)."
+            ])
+        }
+    }
+
     private static func coreRenderTest(arguments: [String]) -> Int32 {
         guard let input = path(from: arguments, at: 2) else { return EXIT_FAILURE }
         guard arguments.indices.contains(3) else {
@@ -94,6 +106,12 @@ enum CoveCommandLine {
             let page = arguments.count >= 9 ? (Int(arguments[8]) ?? 0) : 1
             guard page > 0, page <= document.pageCount else {
                 return navigationTestFailure("Expected a page number within the document.")
+            }
+            if URL(fileURLWithPath: input).pathExtension.lowercased() == "epub" {
+                var error: NSError?
+                let size = document.pageSize(at: page - 1, rotation: 0, error: &error)
+                if let error { throw error }
+                try verifyPageSize(document, page: page - 1, size: size)
             }
             let image = try document.renderPage(at: page - 1, scale: scale, rotation: rotation)
             let output = URL(fileURLWithPath: arguments[3])
@@ -263,14 +281,13 @@ enum CoveCommandLine {
         }
     }
 
-    private static func checkEPUBWorkers(url: URL, pagination: CovePagination, query: String,
+    private static func checkEPUBWorkers(pagination: CovePagination, query: String,
                                          page: Int, top: CGFloat, bottom: CGFloat) throws -> Bool {
         let book = pagination.document
-        let layout = book.reflowLayout
         let sizes = pagination.sizes
-        let thumbnails = CoveThumbnailRenderer(url: url, sizes: sizes, reflowLayout: layout)
-        let renderer = CoveRenderScheduler(documentURL: url, workerCount: 2, reflowLayout: layout)
-        let search = CoveSearchSession(documentURL: url, reflowLayout: layout)
+        let thumbnails = CoveThumbnailRenderer(source: book.workerSource, sizes: sizes)
+        let renderer = CoveRenderScheduler(source: book.workerSource, workerCount: 2)
+        let search = CoveSearchSession(source: book.workerSource)
         defer {
             search.invalidate()
             renderer.invalidate()
@@ -387,6 +404,7 @@ enum CoveCommandLine {
                 var scalars = [UInt32]()
                 for (page, size) in pagination.sizes.enumerated() {
                     try autoreleasepool {
+                        try verifyPageSize(book, page: page, size: size)
                         let content = try book.selectText(at: page, from: .zero,
                             to: CGPoint(x: size.width, y: size.height))
                         // Whitespace and discretionary hyphens change with line wrapping.
@@ -492,7 +510,7 @@ enum CoveCommandLine {
                       layout.pageSize == original.reflowLayout.pageSize || expected != page else {
                     return navigationTestFailure("Anchor mismatch (\(label)), restored \(restored).")
                 }
-                guard try checkEPUBWorkers(url: url, pagination: pagination, query: arguments[3], page: expected,
+                guard try checkEPUBWorkers(pagination: pagination, query: arguments[3], page: expected,
                                            top: start, bottom: end) else {
                     return navigationTestFailure("EPUB render, thumbnail or search mismatch (\(label)).")
                 }
@@ -902,11 +920,30 @@ enum CoveCommandLine {
         layout.fontSize = 14
         do {
             let start = DispatchTime.now()
-            let initial = try CovePagination(url: url)
+            let document = try CoveDocument(contentsOf: url)
+            let opened = DispatchTime.now()
+            let initial = try CovePagination(document: document)
+            let sized = DispatchTime.now()
             try autoreleasepool {
                 _ = try initial.document.renderPage(at: 0, scale: 1, rotation: 0)
             }
             let first = DispatchTime.now()
+            func measureWorker(_ source: CoveDocumentSource) throws -> Double {
+                try autoreleasepool {
+                    let begin = DispatchTime.now()
+                    let worker = try CoveDocument(source: source, cancelled: nil)
+                    let ready = DispatchTime.now()
+                    guard worker.pageCount == document.pageCount else {
+                        throw NSError(domain: "CoveBenchmark", code: 1, userInfo: [
+                            NSLocalizedDescriptionKey: "Worker page count differs from the reader."
+                        ])
+                    }
+                    return elapsed(begin, ready)
+                }
+            }
+            let workerOpen = try measureWorker(document.workerSource)
+            let uncached = try measureWorker(CoveDocumentSource(url: url, layout: document.reflowLayout))
+            let reflowStart = DispatchTime.now()
             let narrowPages = try autoreleasepool {
                 try CovePagination(url: url, layout: layout).sizes.count
             }
@@ -920,7 +957,10 @@ enum CoveCommandLine {
             let end = DispatchTime.now()
             var metrics = [
                 "pages": Double(initial.sizes.count), "narrow_pages": Double(narrowPages),
-                "open_to_bitmap_ms": elapsed(start, first), "reflow_ms": elapsed(first, reflowed),
+                "open_ms": elapsed(start, opened), "sizes_ms": elapsed(opened, sized),
+                "first_render_ms": elapsed(sized, first),
+                "open_to_bitmap_ms": elapsed(start, first), "reflow_ms": elapsed(reflowStart, reflowed),
+                "worker_open_ms": workerOpen, "unindexed_worker_open_ms": uncached,
                 "search_ms": elapsed(reflowed, end), "hits": Double(hits)
             ]
             if let launch = benchmarkStart, launch <= start {

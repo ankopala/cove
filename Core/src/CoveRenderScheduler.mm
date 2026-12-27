@@ -16,8 +16,7 @@
 @end
 
 @implementation CoveRenderScheduler {
-    NSURL *_documentURL;
-    CoveReflowLayout _reflowLayout;
+    CoveDocumentSource *_source;
     NSCondition *_condition;
     NSMutableArray<CoveRenderTask *> *_pendingTasks;
     NSMutableArray<NSThread *> *_workers;
@@ -44,13 +43,17 @@
                         workerCount:(NSUInteger)workerCount
                        reflowLayout:(CoveReflowLayout)layout
 {
+    return [self initWithSource:[[CoveDocumentSource alloc] initWithURL:url layout:layout] workerCount:workerCount];
+}
+
+- (instancetype)initWithSource:(CoveDocumentSource *)source workerCount:(NSUInteger)workerCount
+{
     self = [super init];
     if (self == nil) {
         return nil;
     }
 
-    _documentURL = [url copy];
-    _reflowLayout = layout;
+    _source = source;
     _condition = [[NSCondition alloc] init];
     _pendingTasks = [[NSMutableArray alloc] init];
     _workers = [[NSMutableArray alloc] init];
@@ -122,9 +125,7 @@
 {
     @autoreleasepool {
         NSError *documentError = nil;
-        CoveDocument *document = [[CoveDocument alloc] initWithContentsOfURL:_documentURL
-                                                                reflowLayout:_reflowLayout
-                                                                       error:&documentError];
+        CoveDocument *document = [[CoveDocument alloc] initWithSource:_source cancelled:nil error:&documentError];
 
         while (YES) {
             @autoreleasepool {

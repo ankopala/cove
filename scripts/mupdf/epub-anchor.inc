@@ -1,4 +1,21 @@
 
+/* Pagination already measured every chapter. Use its transformed page box
+ * without loading the HTML again after eviction from the MuPDF store.
+ * The location lookup refreshes invalidated chapter counts before use. */
+int
+cove_epub_page_bounds(fz_context *ctx, fz_document *doc_, int number, fz_rect *bounds)
+{
+	epub_document *doc = (epub_document *)doc_;
+	fz_location loc;
+	if (doc_->make_bookmark != epub_make_bookmark)
+		return 0;
+	loc = fz_location_from_page_number(ctx, doc_, number);
+	if (loc.chapter < 0 || loc.chapter >= doc->spine_len)
+		return 0;
+	*bounds = doc->spine[loc.chapter]->page_bounds;
+	return !fz_is_empty_rect(*bounds);
+}
+
 /* Included after epub-doc.c. MuPDF's own bookmarks are flow pointers.
  * Count UTF-8 bytes instead of nodes: layout may split a word into nodes.
  * Images occupy one unit. Spaces and discretionary breaks are ignored. */
