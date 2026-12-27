@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import plistlib
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -14,8 +15,13 @@ def check(app):
     info = plistlib.loads((contents / "Info.plist").read_bytes())
     name = info["CFBundleIconName"]
     icon = Path(info["CFBundleIconFile"]).with_suffix(".icns")
-    if (resources / icon).read_bytes()[:4] != b"icns":
-        raise ValueError(f"Invalid fallback icon: {icon}")
+    if icon.name != "AppIcon.icns":
+        raise ValueError(f"Expected AppIcon.icns for the running Dock icon, got {icon}")
+    with tempfile.TemporaryDirectory() as tmp:
+        decoded = Path(tmp) / "Dock.iconset"
+        subprocess.run(["iconutil", "-c", "iconset", resources / icon, "-o", decoded], check=True)
+        if not (decoded / "icon_128x128@2x.png").is_file():
+            raise ValueError("Missing Retina Dock icon in AppIcon.icns")
 
     assets = json.loads(subprocess.check_output(["assetutil", "--info", resources / "Assets.car"]))
     expected = {(pt * scale, pt * scale, scale) for pt in (16, 32, 128, 256, 512) for scale in (1, 2)}

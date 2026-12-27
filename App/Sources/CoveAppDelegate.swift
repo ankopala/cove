@@ -28,6 +28,12 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // Multiple local builds share a bundle identifier. Load this build's
+        // Dock icon directly instead of relying on the registered app icon.
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let icon = NSImage(contentsOf: url), icon.isValid {
+            NSApp.applicationIconImage = icon
+        }
         NSWindow.allowsAutomaticWindowTabbing = false
         installMainMenu()
         if isReaderTest {
