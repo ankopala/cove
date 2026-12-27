@@ -11,22 +11,24 @@ final class CoveSearchBar: NSView {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        updateColors()
         layer?.borderWidth = 0.5
 
+        searchField.setAccessibilityLabel("Find in document")
         searchField.placeholderString = "Find in document"
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.font = .systemFont(ofSize: 13)
 
-        configure(button: previousButton, symbol: "chevron.up", tooltip: "Previous match (⇧⌘G)")
-        configure(button: nextButton, symbol: "chevron.down", tooltip: "Next match (⌘G)")
+        configure(button: previousButton, symbol: "chevron.up", label: "Previous match", shortcut: "⇧⌘G")
+        configure(button: nextButton, symbol: "chevron.down", label: "Next match", shortcut: "⌘G")
 
         resultPopup.translatesAutoresizingMaskIntoConstraints = false
         resultPopup.font = .systemFont(ofSize: 11)
+        resultPopup.setAccessibilityLabel("Search results")
         resultPopup.toolTip = "Jump to a search result"
         resultPopup.isEnabled = false
 
+        statusLabel.setAccessibilityLabel("Search status")
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
@@ -69,12 +71,25 @@ final class CoveSearchBar: NSView {
         fatalError("CoveSearchBar is created programmatically")
     }
 
-    private func configure(button: NSButton, symbol: String, tooltip: String) {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+    }
+
+    private func configure(button: NSButton, symbol: String, label: String, shortcut: String) {
         button.translatesAutoresizingMaskIntoConstraints = false
         button.bezelStyle = .texturedRounded
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         button.imagePosition = .imageOnly
-        button.toolTip = tooltip
+        button.setAccessibilityLabel(label)
+        button.toolTip = "\(label) (\(shortcut))"
         button.isEnabled = false
     }
 }

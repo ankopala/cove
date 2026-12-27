@@ -89,11 +89,49 @@ def test_notes(cove, root):
     assert local["y"] > ref["y"] > 0, links
     # The note is several pages into chapter two. Falling back to its start is incorrect.
     assert note["page"] == ref["source"] > 1 and note["y"] > 0, links
+    audit = subprocess.check_output([cove, "--core-epub-audit", path], text=True, timeout=20)
+    assert "Back and Forward after reflow: 2 linked pages" in audit, audit
     for marker in ["锚点所在段落", "Return"]:
         subprocess.run([cove, "--core-epub-anchor-test", path, marker], check=True, timeout=20)
 
 
+def test_note_boundaries(cove, root):
+    from format_smoke import epub, png
+
+    path = root / "boundaries.epub"
+    count = 180
+    for style in ("raised", "image", "space"):
+        refs = []
+        for i in range(count):
+            if style == "raised":
+                ref = f'<a id="r{i}"></a><a href="#n{i}"><sup>Ref</sup></a>'
+            elif style == "image":
+                ref = f'<a id="r{i}" href="#n{i}"><img src="icon.png" width="12"/></a>'
+            else:
+                ref = ('正文' * 16 + f'<span style="vertical-align:super;font-size:75%">\n'
+                       f'<a id="r{i}" href="#n{i}">[{i}]</a></span>')
+            refs.append(ref)
+        notes = ''.join(f'<p><a id="n{i}" href="#r{i}">Back</a></p>' for i in range(count))
+        epub(path, '<p style="line-height:98%">' + '<br/>'.join(refs) + '</p>' + notes +
+             '<p><a href="missing.xhtml#note">Broken</a></p>', None)
+        if style == "image":
+            with ZipFile(path, "a") as archive:
+                archive.writestr("icon.png", png(100))
+        for layout in ([], ["narrow"]):
+            links = json.loads(subprocess.check_output([cove, "--core-links-json", path, *layout], timeout=20))
+            missing = [link for link in links if "missing.xhtml" in link["uri"]]
+            assert len(missing) == 1 and missing[0]["page"] == -1 and missing[0]["y"] is None, missing
+            targets = {link["uri"].split("#")[-1]: link for link in links if link["positioned"]}
+            assert len(targets) == count * 2, (style, len(targets))
+            for i in range(count):
+                note, back = targets[f"n{i}"], targets[f"r{i}"]
+                assert note["page"] == back["source"] and back["page"] == note["source"], (style, note, back)
+                assert abs(note["sourceY"] - back["y"]) < 20, (style, note, back)
+    print("EPUB raised, image and wrapped footnote references passed.")
+
+
 def test(cove, root):
+    test_note_boundaries(cove, root)
     cases = [
         ("basic", {}, "toc"),
         ("rtl", dict(progression="rtl"), "toc"),

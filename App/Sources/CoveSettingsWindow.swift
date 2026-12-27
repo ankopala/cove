@@ -60,6 +60,7 @@ final class CoveSettingsWindow: NSWindowController {
         }
         zoom.setAccessibilityLabel("Default zoom")
         background.setAccessibilityLabel("Page surroundings")
+        positions.toolTip = "Also remembers page size and typography for each EPUB."
         for control: NSControl in [layoutPicker, zoom, background, appearancePicker, night, status, positions, session] {
             control.target = self
             control.action = #selector(updatePreferences)

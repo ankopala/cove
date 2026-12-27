@@ -117,6 +117,10 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
 
     private func runLayoutTest() -> Bool {
         guard let reader = windowControllers.first, reader.coreDocument.pageCount >= 10 else { return false }
+        guard reader.verifySearchFocusForTesting() else {
+            fputs("Search focus or accessibility label check failed.\n", stderr)
+            return false
+        }
         reader.setLayout(.single)
         reader.scrollToPage(3)
         guard reader.visiblePagesForTesting == [3] else { return false }
@@ -799,6 +803,8 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidati
             }
             viewMenu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
         }
+        viewMenu.addItem(withTitle: "Reset EPUB Typography",
+                         action: #selector(CoveWindowController.resetEPUBTypography(_:)), keyEquivalent: "")
         viewMenu.addItem(.separator())
         addViewItem(to: viewMenu, title: "Page Thumbnails", action: #selector(toggleThumbnails(_:)), key: "t", modifiers: [.command, .shift])
         addViewItem(to: viewMenu, title: "Table of Contents", action: #selector(toggleOutline(_:)), key: "d", modifiers: [.command, .shift])

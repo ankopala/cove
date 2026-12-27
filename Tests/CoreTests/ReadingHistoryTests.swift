@@ -60,7 +60,7 @@ enum ReadingHistoryTests {
         try history.save(position, for: first)
         precondition(reopened.position(for: first, pageCount: 10) == position)
         let third = directory.appending(path: "third.epub")
-        precondition(decoded.epubAnchor == nil)
+        precondition(decoded.epubAnchor == nil && decoded.epubTypography == nil)
         var anchored = position
         for invalid in ["", "99", "-1", "100.5", "4097", String(repeating: "9", count: 30)] {
             precondition(CoveEPUBPageSize.parse(width: invalid, height: "500") == nil)
@@ -68,6 +68,8 @@ enum ReadingHistoryTests {
         }
         anchored.epubPageSize = CoveEPUBPageSize.parse(width: " 100 ", height: "4096")
         precondition(anchored.epubPageSize == .custom(width: 100, height: 4096))
+        anchored.epubTypography = .init(fontSize: 18, lineHeightPercent: 150,
+                                        pageMarginPoints: 16, firstLineIndentEm: 2)
         let otherBook = directory.appending(path: "other.epub")
         var adaptive = position
         adaptive.epubPageSize = .adaptivePage
@@ -88,6 +90,7 @@ enum ReadingHistoryTests {
             precondition(saved == anchored)
             return saved.relocating(to: 1, baseline: 0.45)
         }
+        precondition(moved?.epubTypography == anchored.epubTypography)
         precondition(moved?.epubPageSize == anchored.epubPageSize)
         precondition(moved?.page == 1 && moved?.topY == position.topY)
         precondition(abs(moved!.centerX - position.centerX + 0.25) < 0.00001)

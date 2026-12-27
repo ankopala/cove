@@ -43,6 +43,14 @@ struct CoveReadingPosition: Codable, Equatable {
         let baseline: CGFloat // Fraction of the uncropped page height
     }
 
+    struct EPUBTypography: Codable, Equatable {
+        let fontSize: Int
+        let lineHeightPercent: Int
+        let pageMarginPoints: Int
+        let firstLineIndentEm: Int
+    }
+
+    var epubTypography: EPUBTypography?
     var epubAnchor: EPUBAnchor?
     var epubPageSize: CoveEPUBPageSize?
     private(set) var page: Int

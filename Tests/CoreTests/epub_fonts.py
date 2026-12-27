@@ -30,7 +30,7 @@ def make_book(path, body, language, source, family, mode=None):
                       </manifest>''')
             if item == "a.xhtml" and mode:
                 data = data.replace("<body>", f'<body style="writing-mode:{mode}">')
-            if item == "a.xhtml" and source:
+            if item in ("a.xhtml", "b.xhtml") and source:
                 data = data.replace("</head>", '<link rel="stylesheet" href="styles/read.css"/></head>')
             book.writestr(item, data)
         if source:
@@ -70,6 +70,14 @@ def test(cove, root):
     for first in ['local("Absent")', 'url("../missing.otf")', 'url("../a.xhtml")']:
         check(render(latin, source=first + ", " + SOURCE) == embedded, "alternate after " + first)
     check(render(latin, source='url("../missing.otf")') == default, "missing font fallback")
+
+    # Both chapters link the same stylesheet. Only the first should attempt
+    # the missing font, and the second source must still supply the glyphs.
+    make_book(path, latin, "zh", 'url("../missing.otf"), ' + SOURCE, "CoveTest")
+    result = subprocess.run([cove, "--core-render-test", path, image, "2"],
+                            capture_output=True, text=True, timeout=15, check=True)
+    check(result.stderr.count("cannot load font-face: ../missing.otf") == 1, result.stderr)
+    check(image.read_bytes() == embedded, "missing source suppressed alternate font")
 
     def tagged(language):
         return f'<p lang="{language}">{HAN}</p>'

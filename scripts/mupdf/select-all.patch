@@ -1,0 +1,27 @@
+--- a/source/fitz/stext-search.c
++++ b/source/fitz/stext-search.c
+@@ -283,8 +283,22 @@
+ 	int idx, start, end;
+ 	int inside;
+ 
+-	start = find_closest_in_page(page, a);
+-	end = find_closest_in_page(page, b);
++	/* Cove's Select All uses both corners of the logical page. A nearest
++	 * line query can skip runs sharing the first or last baseline. */
++	if (a.x == page->mediabox.x0 && a.y == page->mediabox.y0 &&
++		b.x == page->mediabox.x1 && b.y == page->mediabox.y1)
++	{
++		start = end = 0;
++		for (block = page->first_block; block; block = block->next)
++			if (block->type == FZ_STEXT_BLOCK_TEXT)
++				for (line = block->u.t.first_line; line; line = line->next)
++					end += line_length(line);
++	}
++	else
++	{
++		start = find_closest_in_page(page, a);
++		end = find_closest_in_page(page, b);
++	}
+ 
+ 	if (start > end)
+ 		idx = start, start = end, end = idx;

@@ -334,6 +334,33 @@ enum PageViewTests {
         let narrow = fit(480)
         var final = fit(768)
         final.fontSize = 18
+        var checks = 0
+        do {
+            _ = try CoveDocument(contentsOf: url, reflowLayout: narrow, cancelled: {
+                checks += 1
+                return checks == 2
+            })
+            fatalError("Chapter cancellation was ignored")
+        } catch CocoaError.userCancelled { precondition(checks == 2) }
+
+        let normal = try CovePagination(url: url, layout: narrow)
+        let monitored = try CovePagination(url: url, layout: narrow) { false }
+        precondition(normal.sizes == monitored.sizes)
+        queue.isSuspended = true
+        var activity: [Bool] = []
+        coordinator.activityChanged = { [weak coordinator] in
+            if let coordinator { activity.append(coordinator.isReflowing) }
+        }
+        coordinator.request(url: url, current: initial, target: narrow, delay: 0, completion: obsolete)
+        precondition(activity.isEmpty)
+        let activityDeadline = Date().addingTimeInterval(2)
+        while activity.isEmpty && Date() < activityDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(activity == [true])
+        coordinator.request(url: url, current: initial, target: initial, delay: 0, completion: obsolete)
+        precondition(activity == [true, false])
+        queue.isSuspended = false
         var invalid = narrow
         invalid.fontSize = 0
         var rejected = false
@@ -368,6 +395,7 @@ enum PageViewTests {
         while received == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         guard let received else { fatalError("Reflow timed out") }
         let ready = try received.get()
+        precondition(!coordinator.isReflowing)
         precondition(ready.document.epubProgressionRTL)
         precondition(ready.document.reflowLayout.matches(final) && coordinator.requested == nil)
         precondition(ready.sizes.count == ready.document.pageCount && ready.sizes.allSatisfy { $0 == final.pageSize })
@@ -423,6 +451,24 @@ enum PageViewTests {
         }
         let spaced = CoveEPUBStyle.lineSpacing(180).applied(to: original)
         let combined = CoveEPUBStyle.pageMargins(24).applied(to: spaced)
+        let custom = CoveEPUBStyle.textSize(18).applied(to: CoveEPUBStyle.firstLineIndent(2).applied(to: combined))
+        var newPage = original
+        newPage.pageSize = CGSize(width: 373, height: 641)
+        let encoded = try JSONEncoder().encode(custom.savedTypography)
+        let decoded = try JSONDecoder().decode(CoveReadingPosition.EPUBTypography.self, from: encoded)
+        let restored = newPage.restoringTypography(decoded)
+        precondition(restored.matchesStyle(custom) && restored.pageSize == newPage.pageSize)
+        let reset = restored.restoringTypography(nil)
+        precondition(reset.matches(newPage) && reset.savedTypography == nil)
+        let partial = newPage.restoringTypography(.init(fontSize: -1, lineHeightPercent: 180,
+                                                        pageMarginPoints: 999, firstLineIndentEm: -40))
+        precondition(partial.matchesStyle(spaced))
+        for (_, styles) in CoveEPUBStyle.menus {
+            for style in styles {
+                let choice = style.applied(to: newPage)
+                precondition(newPage.restoringTypography(choice.savedTypography).matches(choice))
+            }
+        }
         let resized = combined.sized(.adaptiveWidth, viewport: CGSize(width: 780, height: 640), zoom: 2,
                                      margin: 16, gap: 12, spread: false, crop: .off, rotation: 0)
         precondition(resized.matchesStyle(combined) && !resized.matches(combined))

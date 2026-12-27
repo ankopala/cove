@@ -57,9 +57,11 @@ prepare_source() {
   fi
 }
 
+prepare_source svg svg-run.c svg-images.patch
 prepare_source cbz mucbz.c mucbz.patch
 prepare_source cbz muimg.c muimg.patch
 prepare_source fitz image.c image.patch
+prepare_source fitz stext-search.c select-all.patch
 prepare_source html epub-doc.c epub-navigation.patch epub-anchor.inc epub-search.inc epub-vertical.inc
 prepare_source html html-imp.h ruby-flow.patch
 prepare_source html html-layout.c ruby-layout.patch

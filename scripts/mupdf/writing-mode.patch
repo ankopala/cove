@@ -1,9 +1,16 @@
 --- a/source/html/css-parse.c
 +++ b/source/html/css-parse.c
-@@ -189,7 +189,19 @@
+@@ -189,7 +189,33 @@
  
  static fz_css_property *fz_new_css_property(fz_context *ctx, fz_pool *pool, const char *name, fz_css_value *value, int spec)
  {
++	static struct css_property_info backgrounds[] = {
++		{ "background-image", PRO_BG_IMAGE }, { "background-repeat", PRO_BG_REPEAT },
++		{ "background-position", PRO_BG_POSITION }, { "background-size", PRO_BG_SIZE }
++	};
++	size_t i;
++	static struct css_property_info max_width = { "max-width", PRO_MAX_WIDTH };
++	static struct css_property_info max_height = { "max-height", PRO_MAX_HEIGHT };
 +	static struct css_property_info ruby = { "ruby-position", PRO_RUBY_POSITION };
 +	static struct css_property_info combine = { "text-combine-upright", PRO_TEXT_COMBINE_UPRIGHT };
 +	static struct css_property_info writing_mode = { "writing-mode", PRO_WRITING_MODE };
@@ -17,6 +24,81 @@
 +	else if (!fz_strcasecmp(name, "ruby-position") || !fz_strcasecmp(name, "-epub-ruby-position") ||
 +		!fz_strcasecmp(name, "-webkit-ruby-position"))
 +		info = &ruby;
++	else if (!fz_strcasecmp(name, "max-width"))
++		info = &max_width;
++	else if (!fz_strcasecmp(name, "max-height"))
++		info = &max_height;
++	for (i = 0; !info && i < nelem(backgrounds); ++i)
++		if (!fz_strcasecmp(name, backgrounds[i].name))
++			info = &backgrounds[i];
  	if (info)
  	{
  		fz_css_property *prop = fz_pool_alloc(ctx, pool, sizeof *prop);
+@@ -208,6 +234,7 @@
+ 	fz_css_value *val = fz_pool_alloc(ctx, pool, sizeof *val);
+ 	val->type = type;
+ 	val->data = NULL;
++	val->source_file = NULL;
+ 	val->args = NULL;
+ 	val->next = NULL;
+ 	return val;
+@@ -218,6 +245,7 @@
+ 	fz_css_value *val = fz_pool_alloc(ctx, pool, sizeof *val);
+ 	val->type = type;
+ 	val->data = fz_pool_strdup(ctx, pool, data);
++	val->source_file = NULL;
+ 	val->args = NULL;
+ 	val->next = NULL;
+ 	return val;
+@@ -682,6 +710,8 @@
+ 	case CSS_LENGTH:
+ 	case CSS_PERCENT:
+ 		v = fz_new_css_value(buf->ctx, buf->pool, buf->lookahead, buf->string);
++		if (v->type == CSS_URI && buf->file && buf->file[0] != '<')
++			v->source_file = fz_pool_strdup(buf->ctx, buf->pool, buf->file);
+ 		next(buf);
+ 		white(buf);
+ 		return v;
+@@ -864,6 +894,24 @@
+ 
+ 		white(buf);
+ 
++		/* EPUB XHTML exposes the qualified name as epub:type.
++		 * Keep the existing dash-match operator distinct from a prefix. */
++		if (!strcmp(c->key, "epub") && accept(buf, '|'))
++		{
++			if (accept(buf, '='))
++			{
++				c->type = '|';
++				c->val = parse_attrib_value(buf);
++				expect(buf, ']');
++				return c;
++			}
++			if (buf->lookahead != CSS_KEYWORD || strcmp(buf->string, "type"))
++				fz_css_error(buf, "expected epub|type");
++			c->key = fz_pool_strdup(buf->ctx, buf->pool, "epub:type");
++			next(buf);
++			white(buf);
++		}
++
+ 		if (accept(buf, '='))
+ 		{
+ 			c->type = '=';
+@@ -960,6 +1008,8 @@
+ 			white(buf);
+ 			if (accept(buf, '+'))
+ 				sel = parse_combinator(buf, '+', sel);
++			else if (accept(buf, '~'))
++				sel = parse_combinator(buf, '~', sel);
+ 			else if (accept(buf, '>'))
+ 				sel = parse_combinator(buf, '>', sel);
+ 			else if (buf->lookahead != ',' && buf->lookahead != '{' && buf->lookahead != EOF)
+@@ -969,6 +1019,8 @@
+ 		}
+ 		else if (accept(buf, '+'))
+ 			sel = parse_combinator(buf, '+', sel);
++		else if (accept(buf, '~'))
++			sel = parse_combinator(buf, '~', sel);
+ 		else if (accept(buf, '>'))
+ 			sel = parse_combinator(buf, '>', sel);
+ 		else

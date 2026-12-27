@@ -1,0 +1,23 @@
+--- a/source/svg/svg-run.c
++++ b/source/svg/svg-run.c
+@@ -25,6 +25,7 @@
+ 
+ #include <string.h>
+ #include <math.h>
++#include "image-path.inc"
+ 
+ /* default page size */
+ #define DEF_WIDTH 612
+@@ -1453,11 +1454,7 @@
+ 		}
+ 		else if (doc->zip)
+ 		{
+-			fz_strlcpy(path, doc->base_uri, sizeof path);
+-			fz_strlcat(path, "/", sizeof path);
+-			fz_strlcat(path, href_att, sizeof path);
+-			fz_urldecode(path);
+-
++			cove_image_path(ctx, path, sizeof path, doc->base_uri, href_att);
+ 			buf = fz_read_archive_entry(ctx, doc->zip, path);
+ 		}
+ 		else

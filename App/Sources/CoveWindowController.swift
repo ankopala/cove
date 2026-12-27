@@ -207,6 +207,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             object: scrollView.contentView
         )
         if isEPUB {
+            reflow.activityChanged = { [weak self] in self?.updateWindowTitle() }
             scrollView.contentView.postsFrameChangedNotifications = true
             NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged(_:)),
                                                    name: NSView.frameDidChangeNotification, object: scrollView.contentView)
@@ -286,8 +287,11 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             layoutDocument()
             return
         }
-        if isEPUB, let rule = saved.epubPageSize {
-            if rule.fixedSize != nil || rule == .adaptivePage { pageSizing = rule }
+        if isEPUB {
+            if let rule = saved.epubPageSize, rule.fixedSize != nil || rule == .adaptivePage {
+                pageSizing = rule
+            }
+            desiredLayout = desiredLayout.restoringTypography(saved.epubTypography)
         }
         restorePosition(saved)
     }
@@ -341,7 +345,10 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     // Keep chapter scans off the scroll and resize paths.
     var persistentPosition: CoveReadingPosition {
         var position = anchorCurrentLayout(readingPosition)
-        if isEPUB { position.epubPageSize = pageSizing }
+        if isEPUB {
+            position.epubPageSize = pageSizing
+            position.epubTypography = desiredLayout.savedTypography
+        }
         return position
     }
 
@@ -381,11 +388,13 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         let percent = Int((zoom * 100).rounded())
         let name = documentURL.lastPathComponent
         let speed = scrollTimer == nil ? nil : autoScroll.speed.rawValue
-        let suffix = speed.map { " — Auto · \($0) pt/s" } ?? ""
+        let activity = reflow.isReflowing ? "Reflowing…" : nil
+        let suffix = activity.map { " — " + $0 } ?? speed.map { " — Auto · \($0) pt/s" } ?? ""
         let title = preferences.showStatusBar ? name : "\(name) — \(page)/\(total) — \(percent)%" + suffix
         if window?.title != title { window?.title = title }
         if preferences.showStatusBar {
-            statusBar.update(layout: mode, page: page, total: total, percent: percent, speed: speed)
+            statusBar.update(layout: mode, page: page, total: total, percent: percent, speed: speed,
+                             notice: coreDocument.epubReadingNotice, activity: activity)
         }
     }
 
@@ -757,6 +766,12 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         }
     }
 
+    @objc func resetEPUBTypography(_ sender: Any?) {
+        guard canReflow else { return }
+        desiredLayout = desiredLayout.restoringTypography(nil)
+        requestReflow(delay: 0)
+    }
+
     @objc func changeEPUBStyle(_ sender: NSMenuItem) {
         guard canReflow, let style = sender.representedObject as? CoveEPUBStyle else { return }
         desiredLayout = style.applied(to: desiredLayout)
@@ -851,6 +866,9 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
             menuItem.title = custom ? pageSizing.title : "Custom…"
             menuItem.state = custom ? .on : .off
             return canReflow
+        }
+        if menuItem.action == #selector(resetEPUBTypography(_:)) {
+            return canReflow && !desiredLayout.matchesStyle(CoveDefaultReflowLayout)
         }
         if menuItem.action == #selector(changeEPUBStyle(_:)) {
             guard let style = menuItem.representedObject as? CoveEPUBStyle else { return false }
@@ -1682,6 +1700,18 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         let clip = scrollView.contentView
         let anchor = makeZoomAnchor(at: CGPoint(x: clip.bounds.midX, y: clip.bounds.midY))
         return (anchor.pageIndex, anchor.unitX, anchor.unitY)
+    }
+
+    func verifySearchFocusForTesting() -> Bool {
+        guard let window else { return false }
+        showSearch(nil)
+        let controls: [NSControl] = [searchBar.searchField, searchBar.previousButton,
+                                     searchBar.nextButton, searchBar.resultPopup, searchBar.statusLabel]
+        let focused = !searchBar.isHidden && searchBar.searchField.currentEditor() != nil &&
+            window.firstResponder === searchBar.searchField.currentEditor()
+        let labeled = controls.allSatisfy { $0.accessibilityLabel()?.isEmpty == false }
+        hideSearch(nil)
+        return focused && labeled && searchBar.isHidden && window.firstResponder === scrollView
     }
 
     func performSearchForTesting(_ query: String) {

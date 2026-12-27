@@ -25,7 +25,7 @@ final class CoveOutlineView: NSView, NSOutlineViewDataSource, NSOutlineViewDeleg
         outlineView.rowSizeStyle = .default
         outlineView.allowsMultipleSelection = false
         outlineView.allowsEmptySelection = true
-        outlineView.focusRingType = .none
+        outlineView.setAccessibilityLabel("Table of contents")
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("title"))
         column.resizingMask = .autoresizingMask
         outlineView.addTableColumn(column)

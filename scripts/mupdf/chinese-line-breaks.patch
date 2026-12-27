@@ -172,10 +172,12 @@
  				{
  					if (mark != prev)
  						add_flow_word(ctx, pool, flow, box, mark, prev, lang);
-@@ -528,12 +621,182 @@
+@@ -528,9 +621,179 @@
  				g->last_brk_cls = this_brk_cls;
  			}
  		}
+-	}
+-	if (mark != text)
 +		if (corner || separator)
 +		{
 +			fz_html_flow *punct;
@@ -186,8 +188,7 @@
 +				punct->vertical_mark = 1;
 +			mark = text;
 +		}
- 	}
--	if (mark != text)
++	}
 +	if (combined)
 +	{
 +		fz_html_flow *word;
@@ -241,9 +242,9 @@
 +	}
 +	else if (mark != text)
  		add_flow_word(ctx, pool, flow, box, mark, text, lang);
- }
- 
- static void
++}
++
++static void
 +generate_text_run(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const char *mark, const char *end, int lang, struct genstate *g)
 +{
 +	const char *p = mark;
@@ -350,12 +351,9 @@
 +	}
 +	if (mark < end)
 +		generate_text_segment(ctx, box, flow, mark, end, lang, g, 0);
-+}
-+
-+static void
- generate_text_run_with_hyphens(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const char *mark, const char *end, int lang, fz_hyphenator *hyph, struct genstate *g)
- {
- 	char word[256];
+ }
+ 
+ static void
 @@ -574,7 +837,7 @@
  	if (flow == NULL)
  		return;
@@ -365,13 +363,13 @@
  	{
  		hyph = fz_lookup_hyphenator(ctx, lang);
  		if (!hyph)
-@@ -586,8 +849,29 @@
+@@ -586,7 +849,28 @@
  
  	while (*text)
  	{
 -		if (bnl && (*text == '\n' || *text == '\r'))
 +		if (g->styled && *text == '\n')
- 		{
++		{
 +			/* Extra breaks consume one blank cell on the outer axis. A space
 +			 * keeps the logical separator and has no visible ink. */
 +			if (text > g->styled->text && text[-1] == '\n')
@@ -392,10 +390,9 @@
 +			++text;
 +		}
 +		else if (bnl && (*text == '\n' || *text == '\r'))
-+		{
+ 		{
  			if (text[0] == '\r' && text[1] == '\n')
  				text += 2;
- 			else
 @@ -633,7 +917,8 @@
  			if (g->at_bol)
  				g->last_brk_cls = UCDN_LINEBREAK_CLASS_WJ;
@@ -406,7 +403,62 @@
  				++text;
  
  			if (hyph)
-@@ -995,7 +1280,7 @@
+@@ -679,9 +964,11 @@
+ 	}
+ }
+ 
++#include "image-path.inc"
++
+ static fz_image *load_html_image(fz_context *ctx, fz_archive *zip, const char *base_uri, const char *src)
+ {
+-	char path[2048];
++	char path[2048] = {0};
+ 	fz_image *img = NULL;
+ 	fz_buffer *buf = NULL;
+ 
+@@ -698,16 +985,16 @@
+ 			buf = fz_new_buffer_from_base64(ctx, src+22, 0);
+ 		else
+ 		{
+-			fz_strlcpy(path, base_uri, sizeof path);
+-			fz_strlcat(path, "/", sizeof path);
+-			fz_strlcat(path, src, sizeof path);
+-			fz_urldecode(path);
+-			fz_cleanname(path);
++			cove_image_path(ctx, path, sizeof path, base_uri, src);
+ 			buf = fz_read_archive_entry(ctx, zip, path);
+ 		}
+ #if FZ_ENABLE_SVG
+-		if (strstr(src, ".svg"))
+-			img = fz_new_image_from_svg(ctx, buf, base_uri, zip);
++		if (strrchr(path, '.') && !fz_strcasecmp(strrchr(path, '.'), ".svg"))
++		{
++			char svg_base[sizeof path];
++			fz_dirname(svg_base, path, sizeof svg_base);
++			img = fz_new_image_from_svg(ctx, buf, svg_base, zip);
++		}
+ 		else
+ #endif
+ 			img = fz_new_image_from_buffer(ctx, buf);
+@@ -772,11 +1059,17 @@
+ 	g->at_bol = 0;
+ }
+ 
++#include "background-parse.inc"
++
+ static void fz_drop_html_box(fz_context *ctx, fz_html_box *box)
+ {
+ 	while (box)
+ 	{
+ 		fz_html_box *next = box->next;
++		if (box->math)
++			fz_drop_display_list(ctx, box->math->list);
++		if (box->background)
++			fz_drop_image(ctx, box->background->image);
+ 		if (box->type == BOX_FLOW)
+ 			fz_drop_html_flow(ctx, box->u.flow.head);
+ 		fz_drop_html_box(ctx, box->down);
+@@ -995,7 +1288,7 @@
  	return flow_box;
  }
  
@@ -415,7 +467,25 @@
  
  static void
  apply_attributes_as_styles(fz_context *ctx, fz_css_style *style, fz_xml *node)
-@@ -1400,6 +1685,29 @@
+@@ -1330,7 +1623,7 @@
+ 		local_style.height.unit = strchr(h_att, '%') ? N_PERCENT : N_LENGTH;
+ 	}
+ 
+-	if (display == DIS_INLINE || display == DIS_INLINE_BLOCK)
++	if (style->float_side || display == DIS_INLINE || display == DIS_INLINE_BLOCK)
+ 	{
+ 		root_box = find_inline_context(ctx, g, root_box);
+ 		img_inline_box = new_box(ctx, g, node, BOX_INLINE, &local_style);
+@@ -1371,6 +1664,8 @@
+ 		gen2_image_common(ctx, g, root_box, node, fz_keep_image(ctx, img), display, style);
+ 	}
+ }
++
++#include "mathml.inc"
+ 
+ static void gen2_image_svg(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node, int display, fz_css_style *style)
+ {
+@@ -1400,6 +1695,31 @@
  	return 0;
  }
  
@@ -442,10 +512,12 @@
 +static int inline_label_mode(fz_context *ctx, struct genstate *g, fz_css_match *match,
 +	fz_xml *node, fz_css_style *style, cove_styled_label *runs);
 +
++#include "static-media.inc"
++
  static void gen2_tag(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node,
  	fz_css_match *match, int display, fz_css_style *style)
  {
-@@ -1408,6 +1716,9 @@
+@@ -1408,6 +1728,9 @@
  	const char *lang_att;
  	const char *dir_att;
  
@@ -455,10 +527,11 @@
  	int save_markup_dir = g->markup_dir;
  	int save_markup_lang = g->markup_lang;
  	char *save_href = g->href;
-@@ -1428,6 +1739,15 @@
+@@ -1427,6 +1750,15 @@
+ 	g->depth++;
  
  	tag = fz_xml_tag(node);
- 
++
 +	/* The body inherits the root's writing mode unless it overrides it. */
 +	if (tag && (!strcmp(tag, "html") || !strcmp(tag, "body")) && match->value[PRO_WRITING_MODE])
 +	{
@@ -467,11 +540,10 @@
 +		else if (!fz_strcasecmp(mode, "vertical-lr")) g->vertical = -1;
 +		else if (!fz_strcasecmp(mode, "horizontal-tb") || !fz_strcasecmp(mode, "initial")) g->vertical = 0;
 +	}
-+
+ 
  	if (style->direction == FZ_BIDI_UNSET)
  	{
- 		dir_att = fz_xml_att(node, "dir");
-@@ -1449,14 +1769,27 @@
+@@ -1449,14 +1781,27 @@
  	}
  
  	lang_att = fz_xml_att(node, "lang");
@@ -480,7 +552,7 @@
  	if (lang_att)
 -		g->markup_lang = fz_text_language_from_string(lang_att);
 +		g->markup_lang = cove_markup_language(lang_att);
- 
++
 +	if (!g->is_fb2 && (display == DIS_INLINE || display == DIS_INLINE_BLOCK))
 +	{
 +		runs.segments = 0;
@@ -488,7 +560,7 @@
 +		if (runs.segments > 0)
 +			styled = &runs;
 +	}
-+
+ 
  	switch (display)
  	{
  	case DIS_INLINE_BLOCK:
@@ -502,19 +574,23 @@
  		break;
  
  	case DIS_BLOCK:
-@@ -1514,6 +1847,11 @@
+@@ -1513,6 +1858,15 @@
+ 
  	if (this_box == NULL)
  		goto end;
- 
++	if (tag && (!strcmp(tag, "audio") || !strcmp(tag, "video")))
++		cove_static_media(ctx, g, this_box, node, style);
++	if (this_box->type == BOX_BLOCK || this_box->type == BOX_TABLE_CELL)
++		cove_load_background(ctx, g, this_box, match);
++
 +	/* Keep the direction on the owner. Descendants still generate their own
 +	 * boxes, so the leaf retains its font, link and fragment target. */
 +	if (this_box->type == BOX_INLINE)
 +		this_box->label_mode = label;
-+
+ 
  	if (tag && (!strcmp(tag, "ol") || !strcmp(tag, "ul") || !strcmp(tag, "dl")))
  	{
- 		int save_list_counter = g->list_counter;
-@@ -1522,14 +1860,14 @@
+@@ -1522,14 +1876,14 @@
  			g->list_counter = fz_atoi(start_att);
  		else
  			g->list_counter = 1;
@@ -531,7 +607,7 @@
  		g->section_depth = save_section_depth;
  	}
  	else if (display == DIS_TABLE)
-@@ -1541,7 +1879,7 @@
+@@ -1541,7 +1895,7 @@
  			g->tab_styles.maxcols = 0;
  			g->tab_styles.ncols = 0;
  			g->tab_styles.styles = NULL;
@@ -540,7 +616,7 @@
  		}
  		fz_always(ctx)
  		{
-@@ -1554,7 +1892,7 @@
+@@ -1554,7 +1908,7 @@
  	}
  	else
  	{
@@ -549,7 +625,7 @@
  	}
  
  end:
-@@ -1564,9 +1902,356 @@
+@@ -1564,7 +1918,354 @@
  	g->depth--;
  }
  
@@ -557,7 +633,7 @@
 +/* Validate the whole sequence before emitting anything. Complex ruby keeps
 + * the ordinary inline fallback, including publisher-provided parentheses. */
 +static fz_xml *ruby_part(fz_xml *node)
- {
++{
 +	while (node && (fz_xml_is_tag(node, "rp") ||
 +		(fz_xml_text(node) && is_all_white(fz_xml_text(node)))))
 +		node = fz_xml_next(node);
@@ -671,7 +747,7 @@
 + * only for a candidate with multiple nodes, not for ordinary paragraphs. */
 +static int label_bytes(fz_xml *parent, int depth)
 +{
- 	fz_xml *node;
++	fz_xml *node;
 +	int total = 0;
 +	if (depth > 8)
 +		return 0;
@@ -902,12 +978,10 @@
 +}
 +
 +static void gen2_children(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *root_node, fz_css_match *root_match, const cove_styled_label *styled)
-+{
-+	fz_xml *node;
+ {
+ 	fz_xml *node;
  	const char *tag, *content;
- 	fz_css_match match;
- 	fz_css_style style;
-@@ -1583,7 +2268,30 @@
+@@ -1583,15 +2284,44 @@
  		}
  	}
  
@@ -939,7 +1013,21 @@
  	{
  		tag = fz_xml_tag(node);
  		if (tag)
-@@ -1636,7 +2344,15 @@
+ 		{
++			/* Publisher CSS must not turn script source into book text. */
++			if (!fz_strcasecmp(tag, "script") || !strcmp(tag, "source") || !strcmp(tag, "track"))
++				continue;
+ 			fz_match_css(ctx, &match, root_match, g->css, node, FZ_CSS_PSEUDO_NONE, g->publisher_css);
+ 			fz_apply_css_style(ctx, g->set, &style, &match);
+ 			apply_attributes_as_styles(ctx, &style, node);
+ 			display = fz_get_css_match_display(&match);
++			if (!strcmp(tag, "math") && display != DIS_NONE && !g->vertical &&
++				cove_math(ctx, g, root_box, node, display, &style))
++				continue;
+ 			if (tag[0]=='b' && tag[1]=='r' && tag[2]==0)
+ 			{
+ 				gen2_break(ctx, g, root_box, node);
+@@ -1636,7 +2366,15 @@
  		}
  		else
  		{
@@ -955,7 +1043,7 @@
  		}
  	}
  
-@@ -1840,7 +2556,7 @@
+@@ -1840,7 +2578,7 @@
  		else
  		{
  			/* Must be text */
@@ -964,7 +1052,7 @@
  			if (len > fragment_len)
  			{
  				/* We need to split this flow box */
-@@ -1879,8 +2595,10 @@
+@@ -1879,8 +2617,10 @@
  			switch (end->type)
  			{
  			case FLOW_WORD:
@@ -977,19 +1065,28 @@
  				break;
  			case FLOW_SPACE:
  				len = 1;
-@@ -2126,6 +2844,8 @@
+@@ -2125,6 +2865,8 @@
+ 
  	fz_css_match root_match, match;
  	struct genstate g = {0};
- 
-+	fz_var(g);
 +
++	fz_var(g);
+ 
  	g.pool = NULL;
  	g.set = set;
- 	g.zip = zip;
-@@ -2234,6 +2954,11 @@
+@@ -2233,7 +2975,19 @@
+ 		fz_apply_css_style(ctx, g.set, &style, &match);
  		display = fz_get_css_match_display(&match);
  		gen2_tag(ctx, &g, tree->root, root, &match, display, &style);
- 
+-
++		if (fz_xml_is_tag(root, "html") && !cove_has_static_content(tree->root) &&
++			fz_xml_find_dfs(root, "script", NULL, NULL))
++		{
++			fz_css_style notice = *tree->root->style;
++			gen2_pseudo_content(ctx, &g, tree->root,
++				"This page requires scripts and has no static content.", &notice);
++		}
++
 +		if (metadata)
 +		{
 +			metadata->vertical = g.vertical;
@@ -998,7 +1095,7 @@
  		detect_directionality(ctx, g.pool, tree->root);
  
  		if (g.is_fb2)
-@@ -2301,6 +3026,8 @@
+@@ -2301,6 +3055,8 @@
  	}
  	fz_always(ctx)
  	{
@@ -1007,16 +1104,22 @@
  		drop_table_styles(ctx, &g.tab_styles);
  		fz_drop_tree(ctx, g.images, (void(*)(fz_context*,void*))fz_drop_image);
  		fz_drop_css(ctx, g.css);
-@@ -2418,7 +3145,7 @@
+@@ -2414,11 +3170,13 @@
+ 	}
+ }
+ 
++#include "fixed-viewport.inc"
++
+ static void
  fz_parse_html_tree(fz_context *ctx,
  	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
  	int try_xml, int try_html5, fz_html_tree *tree, fz_html_metadata *metadata, fz_html_flavor flavor,
 -	int publisher_css,
-+	int publisher_css, const char *language,
++	int publisher_css, const char *language, int epub_mode,
  	float *meta_w,
  	float *meta_h
  )
-@@ -2434,8 +3161,14 @@
+@@ -2434,8 +3192,33 @@
  		patch_mobi_html(ctx, xml->u.doc.pool, fz_xml_root(xml));
  
  	fz_try(ctx)
@@ -1025,45 +1128,86 @@
 +		if (language && root && fz_xml_is_tag(root, "html") &&
 +			!fz_xml_att(root, "lang") && !fz_xml_att(root, "xml:lang"))
 +			fz_xml_add_att(ctx, xml->u.doc.pool, root, "lang", language);
++		/* Resolve EPUB page geometry before applying reader typography. */
++		if (epub_mode == COVE_EPUB_IMAGE)
++			user_css = "@page { margin: 0 !important; } img { width: 100%; }";
++		else if (epub_mode == COVE_EPUB_FIXED)
++		{
++			cove_fixed_viewport(root, meta_w, meta_h);
++			if (*meta_w && *meta_h)
++				user_css = "@page { margin: 0 !important; }";
++		}
  		xml_to_boxes(ctx, set, zip, base_uri, user_css, xml, tree, metadata, flavor, publisher_css,
- 			meta_w, meta_h);
+-			meta_w, meta_h);
++			epub_mode == COVE_NON_EPUB ? meta_w : NULL, epub_mode == COVE_NON_EPUB ? meta_h : NULL);
++		if (epub_mode == COVE_EPUB_IMAGE)
++			cove_image_viewport(tree->root, meta_w, meta_h);
++		if (epub_mode != COVE_NON_EPUB && *meta_w && *meta_h)
++			tree->root->fixed_page = 1;
++		if (tree->root->fixed_page && metadata->vertical)
++		{
++			float tmp = *meta_w;
++			*meta_w = *meta_h;
++			*meta_h = tmp;
++		}
 +	}
  	fz_always(ctx)
  		fz_drop_xml(ctx, xml);
  	fz_catch(ctx)
-@@ -2467,9 +3200,9 @@
+@@ -2467,29 +3250,37 @@
  }
  
  fz_html *
--fz_parse_html(fz_context *ctx,
 +cove_parse_html(fz_context *ctx,
- 	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
--	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css)
-+	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css, const char *language)
- {
- 	fz_html *html = fz_new_derived_html_tree(ctx, fz_html, fz_drop_html_imp);
- 
-@@ -2481,7 +3214,7 @@
- 	html->layout_em = 0;
- 
- 	fz_try(ctx)
--		fz_parse_html_tree(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, &html->tree, &html->metadata, flavor, publisher_css,
-+		fz_parse_html_tree(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, &html->tree, &html->metadata, flavor, publisher_css, language,
- 			&html->meta_w, &html->meta_h);
- 	fz_catch(ctx)
- 	{
-@@ -2490,6 +3223,14 @@
- 	}
- 
- 	return html;
++	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
++	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css, const char *language, int epub_mode)
++{
++	fz_html *html = fz_new_derived_html_tree(ctx, fz_html, fz_drop_html_imp);
++
++	html->meta_w = 0;
++	html->meta_h = 0;
++
++	html->layout_w = 0;
++	html->layout_h = 0;
++	html->layout_em = 0;
++
++	fz_try(ctx)
++		fz_parse_html_tree(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, &html->tree, &html->metadata, flavor, publisher_css, language, epub_mode,
++			&html->meta_w, &html->meta_h);
++	fz_catch(ctx)
++	{
++		fz_drop_html(ctx, html);
++		fz_rethrow(ctx);
++	}
++
++	return html;
 +}
 +
 +fz_html *
-+fz_parse_html(fz_context *ctx,
-+	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
-+	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css)
-+{
-+	return cove_parse_html(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, flavor, publisher_css, NULL);
+ fz_parse_html(fz_context *ctx,
+ 	fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_buffer *buf, const char *user_css,
+ 	int try_xml, int try_html5, fz_html_flavor flavor, int publisher_css)
+ {
+-	fz_html *html = fz_new_derived_html_tree(ctx, fz_html, fz_drop_html_imp);
+-
+-	html->meta_w = 0;
+-	html->meta_h = 0;
+-
+-	html->layout_w = 0;
+-	html->layout_h = 0;
+-	html->layout_em = 0;
+-
+-	fz_try(ctx)
+-		fz_parse_html_tree(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, &html->tree, &html->metadata, flavor, publisher_css,
+-			&html->meta_w, &html->meta_h);
+-	fz_catch(ctx)
+-	{
+-		fz_drop_html(ctx, html);
+-		fz_rethrow(ctx);
+-	}
+-
+-	return html;
++	return cove_parse_html(ctx, set, zip, base_uri, buf, user_css, try_xml, try_html5, flavor, publisher_css, NULL, COVE_NON_EPUB);
  }
  
  typedef struct

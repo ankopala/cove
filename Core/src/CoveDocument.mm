@@ -5,6 +5,7 @@
 #import "CoveDjVuDocument.h"
 #endif
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,7 @@ static const fz_locks_context CoveMuPDFLocks = {
 // No Objective-C objects with ARC-managed lifetimes are created inside this
 // function. MuPDF's fz_try/fz_catch longjmp must never cross an ARC/Swift frame.
 extern "C" int cove_epub_progression_rtl(fz_document *);
+extern "C" void cove_epub_notice(fz_document *, char *, size_t);
 struct cove_labels;
 extern "C" cove_labels *cove_page_labels(fz_context *, fz_page *, fz_stext_page *, int selecting);
 extern "C" fz_point cove_label_point(cove_labels *, fz_point);
@@ -47,6 +49,7 @@ extern "C" int cove_epub_anchor(fz_context *, fz_document *, int *, int64_t *, i
 
 static BOOL CoveOpenDocument(const char *path,
                              CoveReflowLayout layout,
+                             BOOL (^cancelled)(void),
                              fz_context **contextOut,
                              fz_document **documentOut,
                              NSInteger *pageCountOut,
@@ -99,7 +102,23 @@ static BOOL CoveOpenDocument(const char *path,
             }
             fz_layout_document(context, document, layout.pageSize.width, layout.pageSize.height, layout.fontSize);
         }
-        pageCount = fz_count_pages(context, document);
+        if (cancelled) {
+            // Same traversal as fz_count_pages. EPUB lays out each chapter on
+            // first access, so stop before starting another obsolete chapter.
+            int chapters = fz_count_chapters(context, document);
+            for (int chapter = 0; chapter < chapters; ++chapter) {
+                if (cancelled()) {
+                    pageCount = -1;
+                    break;
+                }
+                int count = fz_count_chapter_pages(context, document, chapter);
+                if (count < 0 || count > INT_MAX - pageCount)
+                    fz_throw(context, FZ_ERROR_LIMIT, "Invalid chapter page count");
+                pageCount += count;
+            }
+        } else {
+            pageCount = fz_count_pages(context, document);
+        }
     }
     fz_catch(context)
     {
@@ -109,6 +128,12 @@ static BOOL CoveOpenDocument(const char *path,
         return NO;
     }
 
+    if (pageCount < 0) {
+        fz_drop_document(context, document);
+        fz_drop_context(context);
+        *pageCountOut = -1;
+        return NO;
+    }
     *contextOut = context;
     *documentOut = document;
     *pageCountOut = pageCount;
@@ -306,6 +331,25 @@ static void CoveFreeSearchBuffer(CoveSearchBuffer *buffer)
     memset(buffer, 0, sizeof(*buffer));
 }
 
+// Font ascenders can extend past a borderless EPUB page. Clip highlights
+// in page coordinates after converting vertical labels to their visual runs.
+static int CoveClipHighlights(fz_quad *quads, int *marks, int count, fz_rect bounds)
+{
+    int kept = 0;
+    for (int i = 0; i < count; ++i) {
+        fz_quad q = quads[i];
+        if (fz_is_empty_rect(fz_intersect_rect(fz_rect_from_quad(q), bounds))) continue;
+        fz_point *corners[] = { &q.ul, &q.ur, &q.ll, &q.lr };
+        for (fz_point *point : corners) {
+            point->x = fz_clamp(point->x, bounds.x0, bounds.x1);
+            point->y = fz_clamp(point->y, bounds.y0, bounds.y1);
+        }
+        if (marks) marks[kept] = marks[i];
+        quads[kept++] = q;
+    }
+    return kept;
+}
+
 // This function deliberately contains no Objective-C or C++ objects with
 // destructors. The callback uses C allocation so fz_try/fz_catch remains safe.
 static BOOL CoveSearchPage(fz_context *context,
@@ -347,6 +391,8 @@ static BOOL CoveSearchPage(fz_context *context,
             for (int i = 0; i < buffer.quadCount; ++i)
                 buffer.quads[i] = fz_transform_quad(buffer.quads[i], toPage);
         }
+        if (fz_is_document_reflowable(context, document))
+            buffer.quadCount = CoveClipHighlights(buffer.quads, buffer.hitMarks, buffer.quadCount, pageBounds);
     }
     fz_always(context)
     {
@@ -556,7 +602,12 @@ static BOOL CoveSelectText(fz_context *context,
         start = fz_transform_point(start, toText);
         end = fz_transform_point(end, toText);
         cove_labels *labels = cove_page_labels(context, page, text, 1);
-        if (labels) {
+        if (startPoint.x == selection.pageBounds.x0 && startPoint.y == selection.pageBounds.y0 &&
+            endPoint.x == selection.pageBounds.x1 && endPoint.y == selection.pageBounds.y1) {
+            // Select all in logical reading order, including vertical EPUB columns.
+            start = fz_make_point(text->mediabox.x0, text->mediabox.y0);
+            end = fz_make_point(text->mediabox.x1, text->mediabox.y1);
+        } else if (labels) {
             start = cove_label_point(labels, start);
             end = cove_label_point(labels, end);
         }
@@ -580,6 +631,8 @@ static BOOL CoveSelectText(fz_context *context,
         }
         for (int i = 0; i < selection.quadCount && i < maximumQuads; ++i)
             selection.quads[i] = fz_transform_quad(selection.quads[i], toPage);
+        if (selection.quadCount < maximumQuads && fz_is_document_reflowable(context, document))
+            selection.quadCount = CoveClipHighlights(selection.quads, nullptr, selection.quadCount, selection.pageBounds);
         selection.text = fz_copy_selection(context, text, start, end, 0);
     }
     fz_always(context)
@@ -847,6 +900,14 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
                                   reflowLayout:(CoveReflowLayout)layout
                                          error:(NSError **)error
 {
+    return [self initWithContentsOfURL:url reflowLayout:layout cancelled:nil error:error];
+}
+
+- (nullable instancetype)initWithContentsOfURL:(NSURL *)url
+                                  reflowLayout:(CoveReflowLayout)layout
+                                     cancelled:(BOOL (NS_NOESCAPE ^ _Nullable)(void))cancelled
+                                         error:(NSError **)error
+{
     CGSize size = layout.pageSize;
     CGFloat fontSize = layout.fontSize;
     if (!(size.width >= 100 && size.width <= 4096 && size.height >= 100 && size.height <= 4096 &&
@@ -887,13 +948,17 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     NSInteger pageCount = 0;
     char errorMessage[2048] = {0};
 
-    BOOL opened = CoveOpenDocument(url.fileSystemRepresentation, layout,
+    BOOL opened = CoveOpenDocument(url.fileSystemRepresentation, layout, cancelled,
                                    &context,
                                    &document,
                                    &pageCount,
                                    errorMessage,
                                    sizeof(errorMessage));
     if (!opened) {
+        if (pageCount == -1) {
+            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil];
+            return nil;
+        }
         if (error != NULL) {
             NSString *message = [NSString stringWithUTF8String:errorMessage] ?: @"MuPDF could not open the document.";
             *error = [NSError errorWithDomain:CoveDocumentErrorDomain
@@ -907,6 +972,12 @@ static NSArray<CoveOutlineItem *> *CoveConvertOutline(fz_context *context,
     _document = document;
     _pageCount = pageCount;
     _epubProgressionRTL = cove_epub_progression_rtl(document);
+    char notice[256] = {};
+    cove_epub_notice(document, notice, sizeof(notice));
+    if (notice[0]) {
+        _epubReadingNotice = [[NSString stringWithUTF8String:notice]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
     return self;
 }
 

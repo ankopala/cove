@@ -8,14 +8,19 @@ struct CovePagination {
     let sizes: [CGSize]
 
     init(url: URL, layout: CoveReflowLayout = CoveDefaultReflowLayout,
-         cancelled: () -> Bool = { false }) throws {
-        let opened = try CoveDocument(contentsOf: url, reflowLayout: layout)
+         cancelled: (() -> Bool)? = nil) throws {
+        let opened: CoveDocument
+        do {
+            opened = try CoveDocument(contentsOf: url, reflowLayout: layout, cancelled: cancelled)
+        } catch CocoaError.userCancelled {
+            throw CancellationError()
+        }
         guard opened.pageCount > 0 else {
             throw NSError(domain: "com.ankopala.cove.reader", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "The document has no pages."])
         }
         sizes = try (0..<opened.pageCount).map { index in
-            if cancelled() { throw CancellationError() }
+            if cancelled?() == true { throw CancellationError() }
             var error: NSError?
             let size = opened.pageSize(at: index, rotation: 0, error: &error)
             if let error { throw error }
@@ -61,7 +66,28 @@ extension CoveReflowLayout {
     }
 }
 
-enum CoveEPUBStyle {
+extension CoveReflowLayout {
+    var savedTypography: CoveReadingPosition.EPUBTypography? {
+        guard !matchesStyle(CoveDefaultReflowLayout) else { return nil }
+        return .init(fontSize: Int(fontSize), lineHeightPercent: lineHeightPercent,
+                     pageMarginPoints: pageMarginPoints, firstLineIndentEm: firstLineIndentEm)
+    }
+
+    func restoringTypography(_ saved: CoveReadingPosition.EPUBTypography?) -> Self {
+        var result = CoveDefaultReflowLayout
+        result.pageSize = pageSize
+        guard let saved else { return result }
+        // Ignore unsupported values independently when reading older or newer histories.
+        let choices: [CoveEPUBStyle] = [.textSize(saved.fontSize), .lineSpacing(saved.lineHeightPercent),
+                                        .pageMargins(saved.pageMarginPoints), .firstLineIndent(saved.firstLineIndentEm)]
+        for choice in choices where CoveEPUBStyle.menus.contains(where: { $0.1.contains(choice) }) {
+            result = choice.applied(to: result)
+        }
+        return result
+    }
+}
+
+enum CoveEPUBStyle: Equatable {
     case textSize(Int)
     case lineSpacing(Int)
     case pageMargins(Int)
@@ -100,6 +126,10 @@ enum CoveEPUBStyle {
 @MainActor
 final class CoveEPUBReflow {
     private let queue: OperationQueue
+    var activityChanged: (() -> Void)?
+    private(set) var isReflowing = false {
+        didSet { if isReflowing != oldValue { activityChanged?() } }
+    }
     private var pending: BlockOperation?
     private(set) var requested: CoveReflowLayout?
 
@@ -114,6 +144,7 @@ final class CoveEPUBReflow {
         pending?.cancel()
         pending = nil
         requested = nil
+        isReflowing = false
     }
 
     func request(url: URL, current: CoveReflowLayout, target: CoveReflowLayout,
@@ -134,16 +165,20 @@ final class CoveEPUBReflow {
                 guard let self, self.pending === work else { return }
                 self.pending = nil
                 self.requested = nil
+                self.isReflowing = false
                 completion(result)
             }
         }
-        if delay <= 0 {
-            queue.addOperation(work)
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak work] in
+        let enqueue: @MainActor @Sendable () -> Void = { [weak self, weak work] in
             guard let self, let work, self.pending === work else { return }
             self.queue.addOperation(work)
+            // Skip the resize debounce and avoid flashing on fast reflows.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak work] in
+                guard let self, let work, self.pending === work else { return }
+                self.isReflowing = true
+            }
         }
+        if delay <= 0 { enqueue() }
+        else { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: enqueue) }
     }
 }

@@ -1,16 +1,43 @@
 --- a/source/html/html-imp.h
 +++ b/source/html/html-imp.h
-@@ -197,6 +197,9 @@
+@@ -63,6 +63,8 @@
+ {
+ 	fz_font *fonts[12]; /* Times, Helvetica, Courier in R,I,B,BI */
+ 	fz_html_font_face *custom;
++	fz_tree *failed_sources;
++	int failed_source_count;
+ };
+ 
+ #define UCS_MAX 0x10ffff
+@@ -125,6 +127,7 @@
+ 	char *data;
+ 	fz_css_value *args; /* function arguments */
+ 	fz_css_value *next;
++	const char *source_file;
+ };
+ 
+ enum
+@@ -197,6 +200,12 @@
  	PRO_WIDOWS,
  	PRO_WIDTH,
  	PRO_WORD_SPACING,
 +	PRO_WRITING_MODE,
 +	PRO_TEXT_COMBINE_UPRIGHT,
 +	PRO_RUBY_POSITION,
++	PRO_MAX_WIDTH,
++	PRO_MAX_HEIGHT,
++	PRO_BG_IMAGE, PRO_BG_POSITION, PRO_BG_SIZE, PRO_BG_REPEAT,
  
  	/* Number of real properties. */
  	NUM_PROPERTIES,
-@@ -292,6 +295,7 @@
+@@ -286,12 +295,14 @@
+ 	fz_font *font;
+ 	fz_css_number font_size;
+ 	fz_css_number width, height;
++	fz_css_number max_width, max_height;
+ 	fz_css_number margin[4];
+ 	fz_css_number padding[4];
+ 	fz_css_number border_width[4];
  	fz_css_number inset[4];
  	fz_css_number border_spacing;
  	fz_css_number text_indent;
@@ -18,7 +45,15 @@
  	fz_css_number text_stroke_width;
  	fz_css_number line_height;
  	fz_css_number leading;
-@@ -353,7 +357,14 @@
+@@ -322,6 +333,7 @@
+ 	unsigned int position : 2;
+ 	unsigned int border_collapse : 1;
+ 	unsigned int hyphens : 2;
++	unsigned int float_side : 2;
+ };
+ 
+ struct fz_css_style_splay_s {
+@@ -353,7 +365,15 @@
  	char *title;
  	char *author;
  	char *subject;
@@ -27,22 +62,53 @@
  } fz_html_metadata;
 +
 +/* Private hint on Cove's text extraction device only. */
++enum { COVE_NON_EPUB, COVE_EPUB_REFLOW, COVE_EPUB_FIXED, COVE_EPUB_IMAGE };
 +enum { COVE_LOGICAL_TEXT = 1 << 28 };
 +enum { COVE_LABEL_RESET = 1, COVE_LABEL_HORIZONTAL = -2, COVE_LABEL_RL = -3, COVE_LABEL_LR = -4, COVE_LABEL_WRAPPED = -5,
 +	COVE_COLUMNS_RL = -6, COVE_COLUMNS_LR = -7 };
  
  struct fz_html_s
  {
-@@ -488,6 +499,8 @@
+@@ -476,8 +496,24 @@
+ 	fz_archive *zip;
+ };
+ 
++typedef struct
++{
++	fz_image *image;
++	fz_css_number x, y, w, h;
++	int repeat_x, repeat_y, fit;
++} cove_background;
++
++typedef struct
++{
++	fz_display_list *list;
++	float width, height, baseline;
++} cove_math_info;
++
++fz_css_number cove_bg_number(fz_css_value *value);
++
+ struct fz_html_box_s
+ {
++
+ 	unsigned int type : 3;
+ 	unsigned int is_first_flow : 1; /* for text-indent */
+ 	unsigned int markup_dir : 2;
+@@ -488,8 +524,13 @@
  
  	// to indicate when an inline formatting context has been finished (when interrupted by a block level block)
  	unsigned int stop : 1;
 +	signed int label_mode : 4; /* 0 inherits, 1 resets, negative values select a label */
++	unsigned int fixed_page : 1;
 +	unsigned int vertical_page : 1; /* EPUB root only */
  
  	fz_html_box *up, *down, *next;
++	cove_background *background;
++	cove_math_info *math;
  
-@@ -543,6 +556,23 @@
+ 	const char *tag, *id, *href;
+ 	const fz_css_style *style;
+@@ -543,6 +584,23 @@
  	FLOW_ANCHOR = 6
  };
  
@@ -66,7 +132,7 @@
  struct fz_html_flow_s
  {
  	/* What type of node */
-@@ -566,8 +596,19 @@
+@@ -566,8 +624,19 @@
  	/* The script detected by the bidi code. */
  	unsigned int script : 8;
  

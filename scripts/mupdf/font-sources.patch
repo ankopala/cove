@@ -1,6 +1,119 @@
 --- a/source/html/css-apply.c
 +++ b/source/html/css-apply.c
-@@ -1136,8 +1136,8 @@
+@@ -451,18 +451,16 @@
+ match_att_has_condition(fz_xml *node, const char *att, const char *needle)
+ {
+ 	const char *haystack = fz_xml_att(node, att);
+-	const char *ss;
+-	size_t n;
+-	if (haystack) {
+-		ss = strstr(haystack, needle);
+-		if (ss)
+-		{
+-			n = strlen(needle);
+-
+-			/* Look for exact matches or matching words. */
+-			if ((ss[n] == ' ' || ss[n] == 0) && (ss == haystack || ss[-1] == ' '))
+-				return 1;
+-		}
++	const char *space = " \t\r\n\f";
++	size_t n = strlen(needle);
++	while (haystack && *haystack)
++	{
++		size_t len;
++		haystack += strspn(haystack, space);
++		len = strcspn(haystack, space);
++		if (len && len == n && !memcmp(haystack, needle, n))
++			return 1;
++		haystack += len;
+ 	}
+ 	return 0;
+ }
+@@ -691,20 +689,22 @@
+ 				return 0;
+ 		}
+ 
+-		/* adjacent */
+-		if (sel->combine == '+')
+-		{
+-			fz_xml *prev = fz_xml_prev(node);
+-			while (prev && !fz_xml_tag(prev))
+-				prev = fz_xml_prev(prev);
+-			if (!prev)
+-				return 0;
+-			if (!fz_xml_tag(prev))
+-				return 0;
+-			if (!match_selector(sel->left, prev, FZ_CSS_PSEUDO_NONE))
+-				return 0;
++		/* Adjacent and subsequent element siblings, ignoring text nodes. */
++		if (sel->combine == '+' || sel->combine == '~')
++		{
++			fz_xml *prev;
+ 			if (!match_selector(sel->right, node, pseudo))
+ 				return 0;
++			for (prev = fz_xml_prev(node); prev; prev = fz_xml_prev(prev))
++			{
++				if (!fz_xml_tag(prev))
++					continue;
++				if (match_selector(sel->left, prev, FZ_CSS_PSEUDO_NONE))
++					return 1;
++				if (sel->combine == '+')
++					break;
++			}
++			return 0;
+ 		}
+ 	}
+ 
+@@ -852,12 +852,18 @@
+ 		PRO_BORDER_LEFT_STYLE);
+ }
+ 
++static int
++cove_is_rgb(fz_css_value *value)
++{
++	return value->type == '(' && (!fz_strcasecmp(value->data, "rgb") || !fz_strcasecmp(value->data, "rgba"));
++}
++
+ static void
+ add_shorthand_border(fz_css_match *match, fz_css_value *value, int spec, int T, int R, int B, int L)
+ {
+ 	while (value)
+ 	{
+-		if (value->type == CSS_HASH)
++		if (value->type == CSS_HASH || cove_is_rgb(value))
+ 		{
+ 			if (T) add_property(match, PRO_BORDER_TOP_COLOR, value, spec);
+ 			if (R) add_property(match, PRO_BORDER_RIGHT_COLOR, value, spec);
+@@ -988,8 +994,26 @@
+ static void
+ add_shorthand_background(fz_css_match *match, fz_css_value *value, int spec)
+ {
+-	/* TODO: background-image, -origin, -size, -repeat */
+-	add_property(match, PRO_BACKGROUND_COLOR, value, spec);
++	fz_css_value *v, *image = NULL, *position = NULL, *size = NULL, *repeat = NULL, *color = NULL;
++	for (v = value; v; v = v->next)
++	{
++		if (v->type == ',') return; /* Multiple layers are not supported. */
++		if (v->type == CSS_URI) image = v;
++		else if (v->type == '/') size = v->next;
++		else if (v->type == CSS_HASH || cove_is_rgb(v) ||
++			(v->type == CSS_KEYWORD && lookup_named_color(v->data)))
++			color = v;
++		else if (!strcmp(v->data, "repeat") || !strcmp(v->data, "no-repeat") ||
++			!strcmp(v->data, "repeat-x") || !strcmp(v->data, "repeat-y"))
++			repeat = v;
++		else if (!size && !position && strcmp(v->data, "none"))
++			position = v;
++	}
++	add_property(match, PRO_BACKGROUND_COLOR, color, spec);
++	add_property(match, PRO_BG_IMAGE, image, spec);
++	add_property(match, PRO_BG_POSITION, position, spec);
++	add_property(match, PRO_BG_SIZE, size, spec);
++	add_property(match, PRO_BG_REPEAT, repeat, spec);
+ }
+ 
+ static void
+@@ -1136,8 +1160,8 @@
  	}
  }
  
@@ -11,7 +124,7 @@
  {
  	fz_html_font_face *custom;
  	fz_css_property *prop;
-@@ -1151,7 +1151,6 @@
+@@ -1151,7 +1175,6 @@
  	const char *weight = "normal";
  	const char *style = "normal";
  	const char *variant = "normal";
@@ -19,22 +132,27 @@
  
  	for (prop = declaration; prop; prop = prop->next)
  	{
-@@ -1159,12 +1158,8 @@
+@@ -1159,11 +1182,7 @@
  		if (prop->name == PRO_FONT_WEIGHT) weight = prop->value->data;
  		if (prop->name == PRO_FONT_STYLE) style = prop->value->data;
  		if (prop->name == PRO_FONT_VARIANT) variant = prop->value->data;
 -		if (prop->name == PRO_SRC) src = prop->value->data;
- 	}
- 
+-	}
+-
 -	if (!src)
 -		return;
--
++	}
+ 
  	is_bold = is_bold_from_font_weight(weight);
  	is_italic = is_italic_from_font_style(style);
- 	is_small_caps = !strcmp(variant, "small-caps");
-@@ -1175,11 +1170,11 @@
+@@ -1174,12 +1193,16 @@
+ 	fz_strlcat(path, src, sizeof path);
  	fz_urldecode(path);
  
++	/* A book often repeats the same broken font URL in every chapter.
++	 * Skip just that archive source, allowing later URLs to succeed. */
++	if (tainted && fz_tree_lookup(ctx, set->failed_sources, path))
++		return 0;
  	for (custom = set->custom; custom; custom = custom->next)
 -		if (!strcmp(custom->src, path) && !strcmp(custom->family, family) &&
 +		if (!strcmp(custom->src, path) && !fz_strcasecmp(custom->family, family) &&
@@ -46,16 +164,22 @@
  
  	fz_var(buf);
  	fz_var(font);
-@@ -1217,10 +1212,29 @@
+@@ -1217,7 +1240,31 @@
  		fz_rethrow_if(ctx, FZ_ERROR_SYSTEM);
  		fz_report_error(ctx);
  		fz_warn(ctx, "cannot load font-face: %s", src);
+-	}
++		if (tainted && set->failed_source_count < 128)
++		{
++			set->failed_sources = fz_tree_insert(ctx, set->failed_sources, path, set);
++			++set->failed_source_count;
++		}
 +		return 0;
- 	}
++	}
 +	return 1;
- }
- 
- void
++}
++
++void
 +fz_add_css_font_face(fz_context *ctx, fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_css_property *declaration, int tainted)
 +{
 +	fz_css_property *prop;
@@ -70,13 +194,86 @@
 +		if ((value->type == CSS_URI || value->type == CSS_STRING) &&
 +			try_font_source(ctx, set, zip, base_uri, declaration, tainted, value->data))
 +			break;
+ }
+ 
+ void
+@@ -1429,6 +1476,12 @@
+ 	return make_number(initial, initial_unit);
+ }
+ 
++fz_css_number
++cove_bg_number(fz_css_value *value)
++{
++	return number_from_value(value, 0, N_AUTO);
 +}
 +
-+void
- fz_add_css_font_faces(fz_context *ctx, fz_html_font_set *set, fz_archive *zip, const char *base_uri, fz_css *css, int tainted)
+ static fz_css_number
+ number_from_property(fz_css_match *match, int property, float initial, int initial_unit)
  {
- 	fz_css_rule *rule;
-@@ -1952,6 +1966,8 @@
+@@ -1623,32 +1676,36 @@
+ 		return hash_color(value->data, initial);
+ 	}
+ 
+-	if (value->type == '(' && !strcmp(value->data, "rgb"))
+-	{
+-		fz_css_value *vr, *vg, *vb;
+-		int r, g, b;
+-		vr = value->args;
+-		vg = vr && vr->next ? vr->next->next : NULL; /* skip the ',' nodes */
+-		vb = vg && vg->next ? vg->next->next : NULL; /* skip the ',' nodes */
+-		r = fz_from_css_number(number_from_value(vr, 0, N_NUMBER), 255, 255, 0);
+-		g = fz_from_css_number(number_from_value(vg, 0, N_NUMBER), 255, 255, 0);
+-		b = fz_from_css_number(number_from_value(vb, 0, N_NUMBER), 255, 255, 0);
+-		return make_color(r, g, b, 255);
+-	}
+-
+-	if (value->type == '(' && !strcmp(value->data, "rgba"))
+-	{
+-		fz_css_value *vr, *vg, *vb, *va;
+-		int r, g, b, a;
+-		vr = value->args;
+-		vg = vr && vr->next ? vr->next->next : NULL; /* skip the ',' nodes */
+-		vb = vg && vg->next ? vg->next->next : NULL; /* skip the ',' nodes */
+-		va = vb && vb->next ? vb->next->next : NULL; /* skip the ',' nodes */
+-		r = fz_from_css_number(number_from_value(vr, 0, N_NUMBER), 255, 255, 0);
+-		g = fz_from_css_number(number_from_value(vg, 0, N_NUMBER), 255, 255, 0);
+-		b = fz_from_css_number(number_from_value(vb, 0, N_NUMBER), 255, 255, 0);
+-		a = fz_from_css_number(number_from_value(va, 0, N_NUMBER), 255, 255, 255);
+-		return make_color(r, g, b, a);
++	if (cove_is_rgb(value))
++	{
++		fz_css_value *v = value->args;
++		int channels[4] = { 0, 0, 0, 255 };
++		int commas = v && v->next && v->next->type == ',';
++		int i;
++		for (i = 0; i < 4; ++i)
++		{
++			float x;
++			if (i == 3 && !v)
++				break;
++			if (i && (commas || i == 3))
++			{
++				if (!v || v->type != (commas ? ',' : '/'))
++					return initial;
++				v = v->next;
++			}
++			if (!v || (v->type != CSS_NUMBER && v->type != CSS_PERCENT))
++				return initial;
++			x = fz_css_strtof(v->data, NULL);
++			if (v->type == CSS_PERCENT)
++				x = x * 255 / 100;
++			else if (i == 3)
++				x *= 255;
++			channels[i] = (int)(fz_clamp(x, 0, 255) + 0.5f);
++			v = v->next;
++		}
++		if (v)
++			return initial;
++		return make_color(channels[0], channels[1], channels[2], channels[3]);
+ 	}
+ 
+ 	if (value->type == CSS_KEYWORD)
+@@ -1952,11 +2009,15 @@
  	style->line_height = number_from_property(match, PRO_LINE_HEIGHT, 1.2f, N_SCALE);
  	style->leading = number_from_property(match, PRO_LEADING, 0, N_UNDEFINED);
  
@@ -84,4 +281,21 @@
 +	style->letter_spacing = number_from_value(value && value->type == CSS_LENGTH ? value : NULL, 0, N_LENGTH);
  	style->text_indent = number_from_property(match, PRO_TEXT_INDENT, 0, N_LENGTH);
  	style->text_stroke_width = number_from_property(match, PRO_TEXT_STROKE_WIDTH, 0, N_LENGTH);
+ 
+ 	style->width = number_from_property(match, PRO_WIDTH, 0, N_AUTO);
+ 	style->height = number_from_property(match, PRO_HEIGHT, 0, N_AUTO);
++	style->max_width = number_from_property(match, PRO_MAX_WIDTH, 0, N_AUTO);
++	style->max_height = number_from_property(match, PRO_MAX_HEIGHT, 0, N_AUTO);
+ 
+ 	value = value_from_property(match, PRO_DIRECTION);
+ 	if (value)
+@@ -1991,6 +2052,9 @@
+ 	style->text_fill_color = color_from_properties(match, PRO_TEXT_FILL_COLOR, PRO_COLOR, black);
+ 	style->text_stroke_color = color_from_property(match, PRO_TEXT_STROKE_COLOR, transparent);
+ 	style->background_color = color_from_property(match, PRO_BACKGROUND_COLOR, transparent);
++	value = match->value[PRO_FLOAT];
++	if (value)
++		style->float_side = !strcmp(value->data, "left") ? 1 : !strcmp(value->data, "right") ? 2 : 0;
+ 
+ 	style->border_spacing = number_from_property(match, PRO_BORDER_SPACING, 0, N_LENGTH);
  

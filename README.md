@@ -151,6 +151,45 @@ Cove uses macOS ImageIO to decode WebP images, both standalone and inside
 CBZ archives. WebP pages follow the same natural filename order as JPEG and
 PNG pages. Animated WebP images display their first frame.
 
+Cove reads enhanced EPUBs as static pages. When the package declares
+audio, video, synchronized narration or scripted content, hover over
+**Static EPUB** on the left of the status bar for details. This label
+describes playback and scripting limitations. Text can still reflow.
+
+- Video posters, author-provided transcripts and `noscript` content remain
+  readable. Cove does not play audio or video, follow SMIL timing, or run
+  JavaScript. Media without a poster or fallback can show a placeholder.
+- For a media chapter, Cove follows up to 16 manifest fallback references
+  to find a readable HTML or image alternative. A missing alternative
+  leaves a notice at that chapter's position.
+- Cove cannot unlock protected books. If the package is readable, chapters
+  identified as protected by the archive show a notice so other chapters
+  remain accessible. A protected package document prevents opening the book.
+
+EPUB image chapters follow the book’s spine order. Cove does not insert a
+separate page for cover metadata alone. External SVG files resolve linked
+images relative to the SVG file, while inline SVG uses the chapter directory.
+Images honor CSS `max-width` and `max-height` while retaining the proportions
+of the requested image box. Percentage limits use the available content
+width and page height. Background and border colors accept comma-separated
+RGB/RGBA and space-separated RGB with slash alpha. Block and table-cell backgrounds support one image layer, resolved relative
+to the linked stylesheet or the chapter. Use standard positions, explicit
+sizes, `contain`, `cover`, `repeat`, `repeat-x`, `repeat-y` or `no-repeat`.
+A missing image leaves the background color visible.
+
+In horizontal left-to-right text, a single leading image with `float:left`
+or `float:right` can wrap text in its own paragraph. Positive margins are
+included. If the image or the first word does not fit, Cove uses the normal
+flow. The next paragraph starts below the image. Multiple simultaneous floats,
+cross-paragraph wrapping and layered backgrounds are not supported.
+
+Tables resolve percentage columns against the table width after cell spacing.
+Fixed column widths can shrink to accommodate neighboring text and images.
+Rows taller than a page can continue across page breaks. Very long unbreakable
+words can still force a table beyond the available width.
+
+Rebuild MuPDF before rebuilding the app after updating these patches.
+
 Use **View → EPUB Page Size** to choose how an EPUB is paginated.
 
 - **Adaptive Width** (default) fits the reading area horizontally and keeps
@@ -160,13 +199,20 @@ Use **View → EPUB Page Size** to choose how an EPUB is paginated.
   window or sidebar changes size. Custom width and height each accept whole
   numbers from 100 to 4096 pt.
 
-Adaptive sizing waits 180 ms after resizing stops. It accounts for zoom,
+Adaptive sizing waits 180 ms after resizing stops. If a queued or running
+reflow takes longer than 150 ms after that delay, **Reflowing…** appears in
+the status bar or, when the bar is hidden, the window title. You can keep
+reading the existing pages. A newer request cancels obsolete work between
+chapters during pagination and between pages during size collection. A long
+single chapter can still take time to finish.
+
+Adaptive sizing accounts for zoom,
 cropping and the gutter between facing pages. At 90° and 270° rotation,
 adaptive sizing pauses until the pages are upright or upside down again.
-With **Remember reading position and zoom** enabled, Cove saves the page
-size choice for each book, including both dimensions for custom pages.
-
-The other EPUB controls in **View** apply to the current tab.
+With **Remember reading position and zoom** enabled, Cove remembers each
+book's page size (including custom dimensions) and the four **View** settings
+below. Changes apply to the active book. When the preference is off, Cove
+skips reading and saving these choices.
 
 | Control | Options |
 | --- | --- |
@@ -179,9 +225,11 @@ Line spacing sets the line height relative to the text size in common body
 elements. Page margins control the outer page box. First Line Indent applies
 to the first line of each HTML paragraph (`p`) and scales with its font size.
 It preserves literal spaces in the text, which can add to the indentation.
-Each **Book Default** option resets only that setting. Reopening starts at
-11 pt with the book's styles. Cove uses the saved text anchor to find your
-place again.
+Each **Book Default** option resets only that setting. Choose **View → Reset
+EPUB Typography** to return to 11 pt and the book's line spacing, margins
+and indentation in one step. This keeps the page size and zoom. Books without
+saved typography use these defaults. Cove uses the saved text anchor to find
+your place again.
 
 When a chapter's HTML root has neither `lang` nor `xml:lang`, it inherits
 the first nonblank `dc:language` in the EPUB package. Language tags on
@@ -373,9 +421,44 @@ The reader passes the same page dimensions, base font size, line spacing,
 margins and first-line indent to its independent rendering, search and thumbnail workers.
 Complex layouts and multilingual typography still need further testing.
 
+Cove reads EPUB 3 `rendition:layout` and spine overrides. A pre-paginated
+XHTML chapter with a numeric viewport keeps one page at the declared size.
+Use zoom to resize that page. Font and page presets still apply to flowing
+chapters in the same book. Fixed image chapters use intrinsic dimensions.
+Missing or invalid sizes fall back to reflow. Each axis must be between
+72 and 16,384 units and the canvas may contain at most 32 million square
+units. Content beyond a fixed page is clipped. Complex CSS positioning
+and scripted pages may not match the publisher's layout.
+
+In horizontal EPUB chapters, Cove lays out basic Presentation MathML inline
+or as centered display equations. Supported elements include token text,
+rows, fractions, square roots, subscripts and superscripts. The first child
+of a supported `semantics` expression supplies the visible and searchable
+content. Vertical writing, unsupported elements such as matrices, and
+malformed expressions use the standard HTML text layout. The MathML
+test checks rendered geometry and text search in generated EPUBs.
+
+To audit a local book, append its path to the `epub_audit.py` command below.
+The test compares A5 at 11 pt with a 320 × 480 pt page at 14 pt. It samples
+one eligible internal link per source page and checks Back and Forward
+after remapping the navigation history to the new layout. It also checks
+outline destinations, resolves midpoint anchors after reflow and compares
+the letters and numbers returned by Select All across every page. Pages
+without anchors are counted separately. The comparison ignores punctuation
+and whitespace. It detects changes between layouts, so content missing
+from both layouts still needs independent checks against the source.
+A multi-column table split across pages can change the selection order.
+The audit reports the first differing pages even if character counts match.
+For inspection, `--core-render-test` accepts a book, output PNG, scale,
+rotation, page width, page height, one-based page number and base font size.
+
 Test navigation, nested Chinese headings, encoded relative links, fallback
 and final chapter search with generated EPUB 2 and 3 books. The EPUB 3
 footnote fixture checks same-page anchors, cross-chapter notes and backlinks.
+Additional cases place raised text, image links and wrapped references at
+page boundaries. The table test checks each column across page breaks in
+both layouts. To inspect internal links use `--core-links-json BOOK [narrow]`.
+An unresolved link reports page -1 and a null destination coordinate.
 It also serializes a reading position, reopens the book with every menu
 preset and two additional page sizes, and compares the restored line
 against independent text search results.
@@ -384,6 +467,14 @@ coordinates, then compares full-page and thumbnail pixels with direct
 renders at the corresponding scales.
 
 ```sh
+python3 -B Tests/CoreTests/epub_audit.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_media.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_fixed.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_mathml.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_tables.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_backgrounds.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_css.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
+python3 -B Tests/CoreTests/epub_images.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
 python3 Tests/CoreTests/epub_navigation.py build/DerivedData/Build/Products/Release/Cove.app/Contents/MacOS/Cove
 ```
 
@@ -581,7 +672,7 @@ python3 Tests/fixtures/make_fixture.py --pages 100 --output build/smoke/100-page
 ```
 
 For repeatable performance measurements, use a Release executable. Each
-case starts five fresh processes with the same generated A4 PDF. The OS
+case starts five fresh processes with the same input by default. The OS
 file cache remains warm. Each JSON line includes raw samples, medians and
 the maximum resident set size in bytes.
 
@@ -589,6 +680,7 @@ the maximum resident set size in bytes.
 python3 scripts/benchmark.py "$COVE"
 python3 scripts/benchmark.py "$COVE" --vector
 python3 scripts/benchmark.py "$COVE" --desktop
+python3 scripts/benchmark.py "$COVE" --epub "$BOOK" --query "$TERM" --runs 3
 ```
 
 Core mode measures 100 and 500 pages. It opens one document, reads every page
@@ -597,6 +689,14 @@ size and renders all pages sequentially at 1× through the 96 MiB bitmap cache.
 at document open and `first_render_ms` after reading page sizes. All three
 end when the first bitmap returns. The vector case adds 1,000 rectangles per
 page. Pass `--runs N` to change the sample count.
+
+For EPUB, set `BOOK` to a local EPUB path and `TERM` to a search term.
+The first bitmap includes default pagination and page sizing. `reflow_ms`
+measures a second pagination at 320 × 480 pt with 14 pt type while keeping
+the original document open. `search_ms` scans the original pages synchronously
+and counts hits. The script checks that both page counts and the hit count
+stay consistent across runs. These timings exclude AppKit display, search
+result presentation and scroll performance.
 
 Desktop mode requires an interactive macOS session. It opens a 100-page PDF
 with default reader settings and history disabled. It reports time to
