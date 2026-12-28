@@ -2,6 +2,42 @@ import AppKit
 import CoveCore
 import QuartzCore
 
+struct CoveSelectionEndpoint {
+    let page: Int
+    let point: CGPoint
+}
+
+struct CoveTextRange {
+    private(set) var parts: [Int: CoveTextSelection] = [:]
+
+    var text: String {
+        parts.keys.sorted().compactMap { parts[$0]?.text }
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    // Endpoints are in unrotated page coordinates. Reuse completed pages as
+    // the moving endpoint advances, retreats or crosses the anchor.
+    mutating func select(in book: CoveDocument, from anchor: CoveSelectionEndpoint,
+                         to cursor: CoveSelectionEndpoint) throws {
+        let (first, last) = anchor.page <= cursor.page ? (anchor, cursor) : (cursor, anchor)
+        var next: [Int: CoveTextSelection] = [:]
+        for page in first.page...last.page {
+            let old = parts[page]
+            var error: NSError?
+            let bounds = old?.pageBounds ?? book.pageBounds(at: page, error: &error)
+            if let error { throw error }
+            let start = page == first.page ? first.point : bounds.origin
+            let end = page == last.page ? last.point : CGPoint(x: bounds.maxX, y: bounds.maxY)
+            if let old, old.startPoint == start, old.endPoint == end {
+                next[page] = old
+            } else {
+                next[page] = try book.selectText(at: page, from: start, to: end)
+            }
+        }
+        parts = next
+    }
+}
+
 final class CovePageLayerView: NSView {
     let pageIndex: Int
     var crop: CovePageCrop = .off {
@@ -17,17 +53,18 @@ final class CovePageLayerView: NSView {
     private var selectedMatch: CoveSearchMatch?
     private var highlightZoom: CGFloat = 1
     private var highlightRotation: Int = 0
-    private var selectionLayers: [CAShapeLayer] = []
+    private var selectionLayer: CAShapeLayer?
     private var textSelection: CoveTextSelection?
-    private var selectionZoom: CGFloat = 1
     private var selectionRotation: Int = 0
     private var trackingArea: NSTrackingArea?
     private var selectionStart: CGPoint?
+    fileprivate var isSelecting: Bool { selectionStart != nil }
+    private var scrollTimer: Timer?
     private var lastSelectionUpdate = Date.distantPast
 
     var linkProvider: ((Int, CGPoint) -> CovePageLink?)?
     var linkHandler: ((CovePageLink) -> Void)?
-    var selectionHandler: ((Int, CGPoint, CGPoint, Bool) -> Void)?
+    var selectionHandler: ((Int, CGPoint, CoveSelectionEndpoint, Bool) -> Void)?
     var copyHandler: (() -> Void)?
     var selectAllHandler: (() -> Void)?
 
@@ -62,6 +99,7 @@ final class CovePageLayerView: NSView {
         super.viewDidChangeEffectiveAppearance()
         layer?.borderColor = NSColor.separatorColor.cgColor
         pageNumberLayer?.foregroundColor = NSColor.secondaryLabelColor.cgColor
+        selectionLayer?.fillColor = NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).cgColor
     }
 
     init(pageIndex: Int) {
@@ -87,11 +125,10 @@ final class CovePageLayerView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        bitmap?.frame = bounds
+        updatePageGeometry()
         pageNumberLayer?.frame = CGRect(x: 0, y: bounds.midY - 8, width: bounds.width, height: 16)
         CATransaction.commit()
         rebuildHighlightLayers()
-        rebuildTextSelectionLayers()
     }
 
     override func updateTrackingAreas() {
@@ -144,72 +181,109 @@ final class CovePageLayerView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        cancelDrag()
         window?.makeFirstResponder(self)
         let point = displayPoint(for: event, clamped: true)
         if let link = linkProvider?(pageIndex, point) {
-            selectionStart = nil
             linkHandler?(link)
             return
         }
         selectionStart = point
         lastSelectionUpdate = Date.distantPast
-        selectionHandler?(pageIndex, point, point, false)
+        selectionHandler?(pageIndex, point, CoveSelectionEndpoint(page: pageIndex, point: point), false)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let start = selectionStart else { return }
+        guard selectionStart != nil else { return }
+        scrollTimer?.invalidate()
         let now = Date()
-        guard now.timeIntervalSince(lastSelectionUpdate) >= 0.03 else { return }
-        lastSelectionUpdate = now
-        selectionHandler?(pageIndex, start, displayPoint(for: event, clamped: true), false)
+        if now.timeIntervalSince(lastSelectionUpdate) >= 0.03 {
+            lastSelectionUpdate = now
+            updateDrag(event, finished: false)
+        }
+        // Continue scrolling when the pointer rests beyond the viewport.
+        if let reader = superview as? CoveDocumentView,
+           !reader.visibleRect.contains(reader.convert(event.locationInWindow, from: nil)) {
+            let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] timer in
+                MainActor.assumeIsolated {
+                    guard let self else { timer.invalidate(); return }
+                    guard self.window != nil, NSEvent.pressedMouseButtons & 1 != 0 else {
+                        self.cancelDrag()
+                        return
+                    }
+                    self.updateDrag(event, finished: false)
+                }
+            }
+            scrollTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    private func updateDrag(_ event: NSEvent, finished: Bool) {
+        guard let start = selectionStart, let reader = superview as? CoveDocumentView else { return }
+        if !finished { reader.autoscroll(with: event) }
+        let point = reader.convert(event.locationInWindow, from: nil)
+        if let end = reader.selectionEndpoint(at: point) {
+            selectionHandler?(pageIndex, start, end, finished)
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let start = selectionStart else { return }
+        updateDrag(event, finished: true)
+        cancelDrag()
+    }
+
+    fileprivate func cancelDrag() {
+        scrollTimer?.invalidate()
+        scrollTimer = nil
         selectionStart = nil
-        selectionHandler?(pageIndex, start, displayPoint(for: event, clamped: true), true)
     }
 
-    func setTextSelection(_ selection: CoveTextSelection?, zoom: CGFloat, rotation: Int) {
-        guard textSelection !== selection || selectionZoom != zoom || selectionRotation != rotation else { return }
+    // The bitmap and the selection must move in the same transaction, even
+    // between pinch events when AppKit has not run layout() yet.
+    private func updatePageGeometry() {
+        bitmap?.frame = bounds
+        guard let overlay = selectionLayer, !overlay.bounds.isEmpty else { return }
+        let full = crop.fullFrame(in: bounds)
+        overlay.position = full.origin
+        overlay.setAffineTransform(CGAffineTransform(scaleX: full.width / overlay.bounds.width,
+                                                     y: full.height / overlay.bounds.height))
+    }
+
+    func setTextSelection(_ selection: CoveTextSelection?, rotation: Int) {
+        guard textSelection !== selection || selectionRotation != rotation else { return }
         textSelection = selection
-        selectionZoom = zoom
         selectionRotation = rotation
-        rebuildTextSelectionLayers()
-    }
-
-    private func rebuildTextSelectionLayers() {
-        selectionLayers.forEach { $0.removeFromSuperlayer() }
-        selectionLayers.removeAll()
-        guard let textSelection, let pageLayer = layer else { return }
-
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for quad in textSelection.quads {
-            let points = CoveSearchGeometry.displayPoints(
-                for: quad,
-                pageBounds: textSelection.pageBounds,
-                rotation: selectionRotation,
-                scale: selectionZoom
-            )
-            guard let first = points.first else { continue }
-            let path = CGMutablePath()
-            path.move(to: layerPoint(first))
-            for point in points.dropFirst() {
-                path.addLine(to: layerPoint(point))
-            }
-            path.closeSubpath()
-
-            let selectionLayer = CAShapeLayer()
-            selectionLayer.path = path
-            selectionLayer.fillColor = NSColor.selectedContentBackgroundColor
-                .withAlphaComponent(0.35).cgColor
-            selectionLayer.contentsScale = layer?.contentsScale ?? 1
-            selectionLayer.zPosition = 1
-            pageLayer.addSublayer(selectionLayer)
-            selectionLayers.append(selectionLayer)
+        defer { CATransaction.commit() }
+        guard let selection, let pageLayer = layer else {
+            selectionLayer?.removeFromSuperlayer()
+            selectionLayer = nil
+            return
         }
-        CATransaction.commit()
+
+        // Keep one path in unscaled page coordinates throughout a zoom gesture.
+        let size = CoveSearchGeometry.rotatedPageBounds(selection.pageBounds, rotation: rotation).size
+        let path = CGMutablePath()
+        for quad in selection.quads {
+            let points = CoveSearchGeometry.displayPoints(for: quad, pageBounds: selection.pageBounds,
+                                                           rotation: rotation)
+            path.addLines(between: points.map { CGPoint(x: $0.x, y: size.height - $0.y) })
+            path.closeSubpath()
+        }
+        let overlay = selectionLayer ?? CAShapeLayer()
+        overlay.anchorPoint = .zero
+        overlay.bounds = CGRect(origin: .zero, size: size)
+        overlay.path = path
+        overlay.fillColor = NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).cgColor
+        overlay.contentsScale = pageLayer.contentsScale
+        overlay.zPosition = 1
+        if selectionLayer == nil {
+            pageLayer.addSublayer(overlay)
+            selectionLayer = overlay
+        }
+        updatePageGeometry()
     }
 
     func setHighlights(
@@ -320,7 +394,8 @@ final class CovePageLayerView: NSView {
         layer?.contentsScale = contentsScale
         bitmap?.contentsScale = contentsScale
         pageNumberLayer?.contentsScale = contentsScale
-        selectionLayers.forEach { $0.contentsScale = contentsScale }
+        selectionLayer?.contentsScale = contentsScale
+        updatePageGeometry()
         CATransaction.commit()
     }
 }
@@ -332,6 +407,7 @@ final class CoveDocumentView: NSView {
     private(set) var index = CovePageIndex()
     var crop: CovePageCrop = .off
     private(set) var basePageSizes: [CGSize] = []
+    private var isSpread = false
     private var rotation: Int = 0
 
     let margin: CGFloat = 16
@@ -343,6 +419,7 @@ final class CoveDocumentView: NSView {
         // Identical page indices may now refer to different text. Detach old
         // drag callbacks too, in case the mouse is still down during reflow.
         for view in mounted.values {
+            view.cancelDrag()
             view.selectionHandler = nil
             view.linkHandler = nil
             view.linkProvider = nil
@@ -355,6 +432,9 @@ final class CoveDocumentView: NSView {
     // Only the current rendering neighborhood needs layers and tracking areas.
     func mount(_ retained: Set<Int>, contentsScale: CGFloat) {
         for (page, view) in mounted where !retained.contains(page) || !index.pages.contains(page) {
+            // AppKit sends the whole drag to the original mouse-down view.
+            if view.isSelecting && index.pages.contains(page) { continue }
+            view.cancelDrag()
             if window?.firstResponder === view { window?.makeFirstResponder(enclosingScrollView) }
             view.removeFromSuperview()
             mounted.removeValue(forKey: page)
@@ -381,6 +461,7 @@ final class CoveDocumentView: NSView {
     func updateLayout(viewport: CGSize, zoom: CGFloat, rotation: Int, contentsScale: CGFloat,
                       mode: CovePageLayout, page: Int) {
         self.rotation = rotation
+        isSpread = mode.isSpread
         let pages = mode.pages(at: page, count: basePageSizes.count)
         let sizes = pages.map { index in
             let size = crop.visibleSize(pageSize(at: index))
@@ -397,6 +478,29 @@ final class CoveDocumentView: NSView {
                 view.setContentsScale(contentsScale)
             }
         }
+    }
+
+    func selectionEndpoint(at point: CGPoint) -> CoveSelectionEndpoint? {
+        guard !index.pages.isEmpty else { return nil }
+        // Continuous pages are ordered vertically. Spreads may run right to left.
+        var page = index.pages.lowerBound
+        var high = index.pages.upperBound - 1
+        if page != high && isSpread {
+            let left = index.frames[0].minX < index.frames[1].minX ? page : high
+            let right = left == page ? high : page
+            page = point.x < (pageFrame(at: left).maxX + pageFrame(at: right).minX) / 2 ? left : right
+        } else {
+            while page < high {
+                let mid = (page + high) / 2
+                let split = (pageFrame(at: mid).maxY + pageFrame(at: mid + 1).minY) / 2
+                if point.y < split { high = mid } else { page = mid + 1 }
+            }
+        }
+        let frame = pageFrame(at: page)
+        let full = crop.fullFrame(in: frame)
+        let local = CGPoint(x: min(frame.maxX, max(frame.minX, point.x)) - full.minX,
+                            y: min(frame.maxY, max(frame.minY, point.y)) - full.minY)
+        return CoveSelectionEndpoint(page: page, point: local)
     }
 
     func visiblePageIndices(in rect: CGRect) -> [Int] {
@@ -426,15 +530,12 @@ final class CoveDocumentView: NSView {
         mounted[index]?.setHighlights(matches, selected: selected, zoom: zoom, rotation: rotation)
     }
 
-    func setTextSelection(
-        _ selection: CoveTextSelection?,
-        at index: Int,
-        zoom: CGFloat,
-        rotation: Int
-    ) {
-        mounted[index]?.setTextSelection(selection, zoom: zoom, rotation: rotation)
+    func setTextSelection(_ range: CoveTextRange) {
+        for (page, view) in mounted {
+            let part = range.parts[page]
+            view.setTextSelection(part?.quads.isEmpty == false ? part : nil, rotation: rotation)
+        }
     }
-
 }
 
 final class CoveScrollView: NSScrollView {

@@ -15,7 +15,7 @@ local testing. It uses an ad hoc signature and has not been notarized.
 
 ## Build
 
-Requirements: macOS 13 or newer, Xcode with the macOS SDK, Git, and GNU Make.
+Requirements: macOS 13 or newer, Xcode with the macOS SDK, Python 3, Git, and GNU Make.
 
 ```sh
 git submodule update --init --depth 1 third_party/mupdf
@@ -27,6 +27,12 @@ xcodebuild -project App/Cove.xcodeproj -scheme Cove \
   -configuration Release -derivedDataPath build/DerivedData \
   ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO build
 ```
+
+Release uses `com.ankopala.cove.reader` and Debug uses `com.ankopala.cove.debug`.
+The first Release launch imports reader settings from `com.ankopala.cove`
+if the new domain has none. Both configurations still use the same files in
+`~/Library/Application Support/Cove/` for reading positions, bookmarks and sessions.
+Avoid running both at once when saving a session.
 
 Check the compiled app icon, notices, CPU architectures and local signature
 integrity after building. This check does not establish Developer ID signing
@@ -129,9 +135,10 @@ have changed. The old bitmaps stay visible while replacements arrive.
 
 P2c adds a hierarchical table-of-contents sidebar, internal-link hit testing and
 destination navigation, and mouse text selection with quad-accurate highlighting
-and clipboard copying. Selection currently spans lines within one page; ⌘A
-selects the current page. Links and page bounds are loaded only as pages become
-visible, and only one page selection is retained. HTTP(S) and mailto links open
+and clipboard copying. Drag across pages in continuous mode or across a
+two-page spread. Hold the pointer beyond the viewport to scroll while selecting.
+⌘C copies in document order even when dragging backwards. ⌘A selects the current
+page. HTTP(S) and mailto links open
 externally; unsupported external schemes are ignored.
 
 P2d saves the current page, page-relative scroll position, zoom and rotation on
@@ -618,7 +625,7 @@ page images, so the original text layer and links are not preserved.
 | ⌘Shift+D | Show / hide table of contents |
 | ⌘Shift+T | Show / hide page thumbnails |
 | ⌘C / ⌘A | Copy selection / select current page |
-| ⌘F | Show search; type to search after a short delay |
+| ⌘F | Show search. Type to search after a short delay. Click × at the far right or press Esc to close. |
 | Return in search | Search, or jump to the next result |
 | ⌘G / ⇧⌘G | Next / previous search result |
 | ⌘X / ⌘V in a text field | Cut / paste |
@@ -850,4 +857,4 @@ python3 Tests/CoreTests/format_smoke.py "$COVE" --webp-memory
 
 ## Current limits
 
-The display-list limit counts pages, so memory use varies with page complexity. Additional document formats remain planned. Text selection is limited to one page at a time, and search/selection operate on MuPDF-extractable text, so scanned pages without a text layer require OCR. Interactive checks for smooth scrolling, visual placeholder behavior, zoom clarity, Finder integration, drag-selection feel, and memory use with complex real-world documents still require running the AppKit UI manually.
+The display-list limit counts pages, so memory use varies with page complexity. Additional document formats remain planned. Search and selection operate on MuPDF-extractable text, so scanned pages without a text layer require OCR. Interactive checks for smooth scrolling, visual placeholder behavior, zoom clarity, Finder integration, drag-selection feel, and memory use with complex real-world documents still require running the AppKit UI manually.

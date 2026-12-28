@@ -30,7 +30,8 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Multiple local builds share a bundle identifier. Load this build's
         // Dock icon directly instead of relying on the registered app icon.
-        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+        if let file = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+           let url = Bundle.main.url(forResource: file, withExtension: nil),
            let icon = NSImage(contentsOf: url), icon.isValid {
             NSApp.applicationIconImage = icon
         }
@@ -39,6 +40,9 @@ final class CoveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         if isReaderTest {
             history = nil
         } else {
+            if Bundle.main.bundleIdentifier == "com.ankopala.cove.reader" {
+                CovePreferences.importIfNeeded(into: .standard, from: "com.ankopala.cove")
+            }
             preferences = .load(from: .standard)
         }
         applyPreferences(preferences)

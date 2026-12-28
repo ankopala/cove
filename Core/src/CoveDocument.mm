@@ -653,15 +653,16 @@ static BOOL CoveSelectText(fz_context *context,
         start = fz_transform_point(start, toText);
         end = fz_transform_point(end, toText);
         cove_labels *labels = cove_page_labels(context, page, text, 1);
-        if (startPoint.x == selection.pageBounds.x0 && startPoint.y == selection.pageBounds.y0 &&
-            endPoint.x == selection.pageBounds.x1 && endPoint.y == selection.pageBounds.y1) {
-            // Select all in logical reading order, including vertical EPUB columns.
+        // Either endpoint may be a logical page boundary in a multi-page
+        // selection, including on vertical EPUB pages.
+        if (startPoint.x == selection.pageBounds.x0 && startPoint.y == selection.pageBounds.y0)
             start = fz_make_point(text->mediabox.x0, text->mediabox.y0);
-            end = fz_make_point(text->mediabox.x1, text->mediabox.y1);
-        } else if (labels) {
+        else if (labels)
             start = cove_label_point(labels, start);
+        if (endPoint.x == selection.pageBounds.x1 && endPoint.y == selection.pageBounds.y1)
+            end = fz_make_point(text->mediabox.x1, text->mediabox.y1);
+        else if (labels)
             end = cove_label_point(labels, end);
-        }
         selection.quadCount = fz_highlight_selection(
             context, text, start, end, selection.quads, maximumQuads);
         if (labels && selection.quadCount > 0) {

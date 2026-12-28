@@ -54,7 +54,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     private var outlineItems: [CoveOutlineItem]?
     private var linksByPage: [Int: [CovePageLink]] = [:]
     private var pageBoundsByPage: [Int: CGRect] = [:]
-    private var textSelection: CoveTextSelection?
+    private var textSelection = CoveTextRange()
     private var searchBarHeightConstraint: NSLayoutConstraint!
     private var searchDebounceWorkItem: DispatchWorkItem?
     private var searchResults: [CoveSearchMatch] = []
@@ -143,6 +143,8 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         searchBar.searchField.action = #selector(searchFieldSubmitted(_:))
         searchBar.searchField.sendsWholeSearchString = true
         searchBar.searchField.sendsSearchStringImmediately = false
+        searchBar.closeButton.target = self
+        searchBar.closeButton.action = #selector(hideSearch(_:))
         searchBar.previousButton.target = self
         searchBar.previousButton.action = #selector(findPrevious(_:))
         searchBar.nextButton.target = self
@@ -196,7 +198,7 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
                 self?.open(link: link)
             }
             pageView.selectionHandler = { [weak self] pageIndex, start, end, finished in
-                self?.selectText(on: pageIndex, displayStart: start, displayEnd: end, finished: finished)
+                self?.selectText(on: pageIndex, displayStart: start, displayEnd: end.point, endPage: end.page, finished: finished)
             }
             pageView.copyHandler = { [weak self] in self?.copy(nil) }
             pageView.selectAllHandler = { [weak self] in self?.selectAll(nil) }
@@ -1330,70 +1332,50 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         on pageIndex: Int,
         displayStart: CGPoint,
         displayEnd: CGPoint,
+        endPage: Int? = nil,
         finished: Bool
     ) {
-        if mode.isSpread { focusedPage = pageIndex }
-        guard coreDocument.supportsTextSelection else { return }
-        guard let bounds = pageBounds(for: pageIndex) else { return }
-        let start = CoveSearchGeometry.pagePoint(
-            fromDisplayPoint: displayStart,
-            pageBounds: bounds,
-            rotation: rotation,
-            scale: zoom
-        )
-        let end = CoveSearchGeometry.pagePoint(
-            fromDisplayPoint: displayEnd,
-            pageBounds: bounds,
-            rotation: rotation,
-            scale: zoom
-        )
+        let target = endPage ?? pageIndex
+        if mode.isSpread { focusedPage = target }
+        guard coreDocument.supportsTextSelection,
+              let startBounds = pageBounds(for: pageIndex),
+              let endBounds = pageBounds(for: target) else { return }
+        let start = CoveSearchGeometry.pagePoint(fromDisplayPoint: displayStart, pageBounds: startBounds,
+                                                  rotation: rotation, scale: zoom)
+        let end = CoveSearchGeometry.pagePoint(fromDisplayPoint: displayEnd, pageBounds: endBounds,
+                                                rotation: rotation, scale: zoom)
         do {
-            let selection = try coreDocument.selectText(at: pageIndex, from: start, to: end)
-            clearTextSelection()
-            if !selection.quads.isEmpty {
-                textSelection = selection
-            }
+            try textSelection.select(in: coreDocument,
+                                     from: CoveSelectionEndpoint(page: pageIndex, point: start),
+                                     to: CoveSelectionEndpoint(page: target, point: end))
             updateTextSelectionOverlay()
         } catch {
             if finished {
+                clearTextSelection()
                 NSLog("Cove text selection failed: %@", error.localizedDescription)
             }
         }
     }
 
     private func clearTextSelection() {
-        guard let selection = textSelection else { return }
-        textSelection = nil
-        scrollView.readingView.setTextSelection(
-            nil,
-            at: selection.pageIndex,
-            zoom: zoom,
-            rotation: rotation
-        )
+        guard !textSelection.parts.isEmpty else { return }
+        textSelection = CoveTextRange()
+        updateTextSelectionOverlay()
     }
 
     private func updateTextSelectionOverlay() {
-        guard let selection = textSelection else { return }
-        scrollView.readingView.setTextSelection(
-            selection,
-            at: selection.pageIndex,
-            zoom: zoom,
-            rotation: rotation
-        )
+        scrollView.readingView.setTextSelection(textSelection)
     }
 
     override func selectAll(_ sender: Any?) {
         guard coreDocument.supportsTextSelection else { return }
-        let pageIndex = currentPageIndex()
-        guard let bounds = pageBounds(for: pageIndex) else { return }
+        let page = currentPageIndex()
+        guard let bounds = pageBounds(for: page) else { return }
         do {
-            let selection = try coreDocument.selectText(
-                at: pageIndex,
-                from: CGPoint(x: bounds.minX, y: bounds.minY),
-                to: CGPoint(x: bounds.maxX, y: bounds.maxY)
-            )
-            clearTextSelection()
-            textSelection = selection
+            let end = CGPoint(x: bounds.maxX, y: bounds.maxY)
+            try textSelection.select(in: coreDocument,
+                                     from: CoveSelectionEndpoint(page: page, point: bounds.origin),
+                                     to: CoveSelectionEndpoint(page: page, point: end))
             updateTextSelectionOverlay()
         } catch {
             NSLog("Cove could not select page text: %@", error.localizedDescription)
@@ -1401,7 +1383,8 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     @objc func copy(_ sender: Any?) {
-        guard let text = textSelection?.text, !text.isEmpty else {
+        let text = textSelection.text
+        guard !text.isEmpty else {
             NSSound.beep()
             return
         }
@@ -1706,11 +1689,12 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
         guard let window else { return false }
         showSearch(nil)
         let controls: [NSControl] = [searchBar.searchField, searchBar.previousButton,
-                                     searchBar.nextButton, searchBar.resultPopup, searchBar.statusLabel]
+                                     searchBar.nextButton, searchBar.resultPopup, searchBar.statusLabel,
+                                     searchBar.closeButton]
         let focused = !searchBar.isHidden && searchBar.searchField.currentEditor() != nil &&
             window.firstResponder === searchBar.searchField.currentEditor()
         let labeled = controls.allSatisfy { $0.accessibilityLabel()?.isEmpty == false }
-        hideSearch(nil)
+        searchBar.closeButton.performClick(nil)
         return focused && labeled && searchBar.isHidden && window.firstResponder === scrollView
     }
 
@@ -1734,8 +1718,8 @@ final class CoveWindowController: NSWindowController, NSWindowDelegate, NSSearch
     }
 
     var outlineVisibleForTesting: Bool { outlineVisible }
-    var selectedTextForTesting: String { textSelection?.text ?? "" }
-    var selectionQuadCountForTesting: Int { textSelection?.quads.count ?? 0 }
+    var selectedTextForTesting: String { textSelection.text }
+    var selectionQuadCountForTesting: Int { textSelection.parts.values.reduce(0) { $0 + $1.quads.count } }
 
     func openFirstOutlineDestinationForTesting() -> Bool {
         toggleOutline(nil)

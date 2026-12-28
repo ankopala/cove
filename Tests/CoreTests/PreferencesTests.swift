@@ -17,6 +17,17 @@ enum PreferencesTests {
                                      rememberPositions: false, restoreSession: true)
         custom.save(to: defaults)
         precondition(CovePreferences.load(from: UserDefaults(suiteName: suite)!) == custom)
+        let newSuite = suite + ".reader"
+        let migrated = UserDefaults(suiteName: newSuite)!
+        defer { migrated.removePersistentDomain(forName: newSuite) }
+        defaults.set("unrelated", forKey: "OtherKey")
+        CovePreferences.importIfNeeded(into: migrated, from: suite)
+        precondition(CovePreferences.load(from: migrated) == custom)
+        precondition(migrated.object(forKey: "OtherKey") == nil)
+        initial.save(to: migrated)
+        CovePreferences.importIfNeeded(into: migrated, from: suite)
+        precondition(CovePreferences.load(from: migrated) == initial)
+        precondition(CovePreferences.load(from: defaults) == custom)
         custom.appearance = .light
         custom.nightReading = false
         custom.rememberPositions = true

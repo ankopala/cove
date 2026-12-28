@@ -6,6 +6,8 @@ enum PageViewTests {
     @MainActor static func main() throws {
         testThumbnailRendering()
         testPinchContinuity()
+        try testSelectionZoom()
+        try testCrossPageSelection()
         try testPageProgression()
         try testVerticalText()
         try testBackgroundOpen()
@@ -137,6 +139,100 @@ enum PageViewTests {
         print("Pinch continuity passed: 60 frames, consecutive gestures, anchor, bucket crossing and limits.")
     }
 
+    @MainActor static func testSelectionZoom() throws {
+        let url = URL(fileURLWithPath: CommandLine.arguments[3])
+        let book = try CoveDocument(contentsOf: url)
+        let selection = try book.selectText(at: 0, from: .zero, to: CGPoint(x: 420, y: 595))
+        precondition(selection.quads.count > 1)
+        let reader = CoveDocumentView(frame: .zero)
+        let size = selection.pageBounds.size
+        reader.configure(basePageSizes: [size])
+        let image = try book.renderPage(at: 0, scale: 1, rotation: 0)
+        for rotation in [0, 90, 180, 270] {
+            func zoom(_ scale: CGFloat) {
+                reader.updateLayout(viewport: size, zoom: scale, rotation: rotation, contentsScale: 2,
+                                    mode: .continuous, page: 0)
+            }
+            zoom(1)
+            reader.mount([0], contentsScale: 2)
+            let page = reader.pageViews.first!
+            page.setImage(image, contentsScale: 2)
+            page.setTextSelection(selection, rotation: rotation)
+            let overlay = page.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.first!
+            let path = overlay.path!
+            let local = path.boundingBoxOfPath
+            for step in 0..<60 {
+                let scale = 1 + CGFloat(step < 30 ? step : 60 - step) / 40
+                reader.crop = step < 30 ? .off : .medium
+                zoom(scale)
+                page.setTextSelection(selection, rotation: rotation)
+                if step == 30 { page.setImage(image, contentsScale: 2) }
+                page.layoutSubtreeIfNeeded()
+                let shapes = page.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }
+                precondition(shapes.count == 1 && shapes.first === overlay && overlay.path === path)
+                precondition(overlay.animationKeys()?.isEmpty != false && page.hasImage)
+                let full = reader.crop.fullFrame(in: page.bounds)
+                let mapped = overlay.convert(local, to: page.layer!)
+                precondition(abs(mapped.minX - (full.minX + local.minX * scale)) < 0.001)
+                precondition(abs(mapped.maxY - (full.minY + local.maxY * scale)) < 0.001)
+                precondition(page.layer!.sublayers!.first!.frame == page.bounds)
+            }
+            page.setTextSelection(nil, rotation: rotation)
+            precondition(overlay.superlayer == nil)
+        }
+        print("Selection stayed aligned through 240 zoom steps, rotation, crop and bitmap replacement.")
+    }
+
+    @MainActor static func testCrossPageSelection() throws {
+        let reader = CoveDocumentView(frame: .zero)
+        let size = CGSize(width: 360, height: 220)
+        reader.configure(basePageSizes: Array(repeating: size, count: 1000))
+        for mode in [CovePageLayout.continuous, .facing, .facingRTL] {
+            reader.crop = .medium
+            reader.updateLayout(viewport: size, zoom: 1.5, rotation: 90, contentsScale: 2,
+                                mode: mode, page: 8)
+            for page in [8, 9] {
+                let frame = reader.pageFrame(at: page)
+                let hit = reader.selectionEndpoint(at: CGPoint(x: frame.midX, y: frame.midY))!
+                precondition(hit.page == page)
+                precondition(abs(hit.point.x - 165) < 0.001 && abs(hit.point.y - 270) < 0.001)
+            }
+        }
+        let book = try CoveDocument(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+        let start = CoveSelectionEndpoint(page: 1, point: CGPoint(x: 35, y: 101))
+        let end = CoveSelectionEndpoint(page: 4, point: CGPoint(x: 352, y: 70))
+        var range = CoveTextRange()
+        try range.select(in: book, from: start, to: end)
+        let forward = range.text
+        precondition(range.parts.count == 4 && range.parts.values.allSatisfy { !$0.quads.isEmpty })
+        precondition(forward.hasPrefix("P1") && forward.hasSuffix("MuPDF"))
+        precondition(forward.contains("page 2") && forward.contains("page 3") &&
+                     forward.contains("page 4") && !forward.contains("page 5"))
+        reader.updateLayout(viewport: size, zoom: 1, rotation: 0, contentsScale: 2,
+                            mode: .continuous, page: 1)
+        func checkHighlights(_ expected: Set<Int>) {
+            reader.setTextSelection(range)
+            let highlighted = reader.pageViews.filter { view in
+                view.layer?.sublayers?.contains { $0 is CAShapeLayer } == true
+            }
+            precondition(Set(highlighted.map(\.pageIndex)) == expected)
+        }
+        reader.mount([3, 4, 5], contentsScale: 2)
+        checkHighlights([3, 4])
+        reader.mount([0, 1, 2, 3], contentsScale: 2)
+        checkHighlights([1, 2, 3])
+        let middle = range.parts[2]!
+        try range.select(in: book, from: end, to: start)
+        precondition(range.text == forward && range.parts[2] === middle)
+        try range.select(in: book, from: start, to: CoveSelectionEndpoint(page: 2, point: end.point))
+        precondition(range.parts.count == 2 && !range.text.contains("page 3"))
+        checkHighlights([1, 2])
+        try range.select(in: book, from: start, to: start)
+        precondition(range.text.isEmpty)
+        checkHighlights([])
+        print("Cross-page selection passed: partial endpoints, reverse drag, shrink, crop and RTL spreads.")
+    }
+
     static func testVerticalText() throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
         for mode in ["vertical-rl", "vertical-lr"] {
@@ -175,6 +271,13 @@ enum PageViewTests {
                 }
                 precondition(count == 45 && dest.pageIndex > 0)
                 let note = try quad("注释", dest.pageIndex)
+                var passage = CoveTextRange()
+                let from = CoveSelectionEndpoint(page: 0, point: second.upperLeft)
+                let to = CoveSelectionEndpoint(page: dest.pageIndex, point: note.lowerRight)
+                try passage.select(in: book, from: to, to: from)
+                let copied = passage.text
+                precondition(!copied.contains("开篇") && copied.contains("另一列") && copied.contains("注释"))
+                precondition(copied.components(separatedBy: "WiMi").count == 46)
                 precondition(abs(dest.point.y - note.upperLeft.y) < 2)
                 precondition(abs(dest.point.x - note.upperLeft.x) < 10)
                 let restored = book.resolveEPUB(chapter: anchor.chapter, offset: anchor.offset)

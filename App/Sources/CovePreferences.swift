@@ -34,6 +34,14 @@ struct CovePreferences: Equatable {
 
     private static let key = "CoveReaderPreferences"
 
+    // Only copy Cove's reader settings. Leave system-managed defaults and the
+    // original domain untouched so a previous build can still use them.
+    static func importIfNeeded(into defaults: UserDefaults, from domain: String) {
+        guard defaults.object(forKey: key) == nil,
+              let previous = defaults.persistentDomain(forName: domain)?[key] as? [String: Any] else { return }
+        defaults.set(previous, forKey: key)
+    }
+
     static func load(from defaults: UserDefaults) -> Self {
         let values = defaults.dictionary(forKey: key) ?? [:]
         var result = Self()
